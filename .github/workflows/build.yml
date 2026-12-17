@@ -63,18 +63,35 @@ jobs:
             --exclude-module pandas `
             01gate_player.py
 
-      - name: Package Windows release archive
+      - name: Package Windows portable archive
         shell: pwsh
         run: |
           Copy-Item LICENSE "dist/01GATE_Player/LICENSE"
           Copy-Item README.md "dist/01GATE_Player/README.md"
           Compress-Archive -Path "dist/01GATE_Player/*" -DestinationPath "01GATE_Player-Windows-x64.zip" -Force
 
-      - name: Upload Windows artifact
+      - name: Build Windows Installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          if ($iscc) {
+            $isccPath = $iscc.Source
+          } elseif (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe") {
+            $isccPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          } else {
+            choco install innosetup -y --no-progress
+            $isccPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          & $isccPath installer.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:
           name: 01GATE_Player-Windows-x64
-          path: 01GATE_Player-Windows-x64.zip
+          path: |
+            01GATE_Player-Windows-x64.zip
+            release_installer/01GATE_Player-Setup-x64.exe
 
   build-macos:
     name: Build macOS (Apple Silicon)

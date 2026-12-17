@@ -63,9 +63,10 @@
 ## Installation
 
 ### Option 1 — Prebuilt Releases (No Python Required)
-Download the archive for your OS from **[Releases](https://github.com/01gate-dev/01gate-player/releases)** (built automatically from source via GitHub Actions):
+Download the installer or archive for your OS from **[Releases](https://github.com/01gate-dev/01gate-player/releases)** (built automatically from source via GitHub Actions):
 
-- **Windows (`01GATE_Player-Windows-x64.zip`):** Extract and run `01GATE_Player.exe`. Optional: run `01GATE_Player.exe --register-all` to register video & audio formats in Windows Default Apps.
+- **Windows Installer (`01GATE_Player-Setup-x64.exe`) — Recommended:** Standard Windows setup wizard (no admin rights required). Installs into `%LOCALAPPDATA%\Programs\01GATE Player`, creates Start Menu & Desktop shortcuts, registers video & audio file associations automatically, and adds a clean *Installed Apps* uninstaller.
+- **Windows Portable (`01GATE_Player-Windows-x64.zip`):** Extract and run `01GATE_Player.exe` with no installation. Optional: run `01GATE_Player.exe --register-all` to register video & audio formats in Windows Default Apps.
 - **macOS (`01GATE_Player-macOS-arm64.zip`):** Extract and move `01GATE Player.app` to `/Applications`. Because open-source builds are unsigned, if macOS warns about an unidentified developer on first launch, run once in Terminal:
   ```bash
   xattr -cr "/Applications/01GATE Player.app"
