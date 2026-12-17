@@ -63,35 +63,46 @@ jobs:
             --exclude-module pandas `
             01gate_player.py
 
-      - name: Package Windows portable archive
+      - name: Package Windows portable archive & Source Setup archive
         shell: pwsh
         run: |
           Copy-Item LICENSE "dist/01GATE_Player/LICENSE"
           Copy-Item README.md "dist/01GATE_Player/README.md"
           Compress-Archive -Path "dist/01GATE_Player/*" -DestinationPath "01GATE_Player-Windows-x64.zip" -Force
 
-      - name: Build Windows Installer (Inno Setup)
+          New-Item -ItemType Directory -Force -Path "source-stage/assets/qr" | Out-Null
+          Copy-Item 01GATE_Player_Setup.bat, 01gate_player.py, requirements.txt, LICENSE, README.md "source-stage/"
+          Copy-Item "assets/01GATE.png" "source-stage/assets/"
+          Copy-Item "assets/qr/*" "source-stage/assets/qr/"
+          Compress-Archive -Path "source-stage/*" -DestinationPath "01GATE_Player-Source-Setup.zip" -Force
+
+      - name: Build Windows Liquid Glass Setup Installer (.exe)
         shell: pwsh
         run: |
-          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
-          if ($iscc) {
-            $isccPath = $iscc.Source
-          } elseif (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe") {
-            $isccPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
-          } else {
-            choco install innosetup -y --no-progress
-            $isccPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
-          }
-          & $isccPath installer.iss
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -c "import os, zipfile; zf = zipfile.ZipFile('payload.zip', 'w', compression=zipfile.ZIP_LZMA); [zf.write(os.path.join(r, f), os.path.relpath(os.path.join(r, f), 'dist/01GATE_Player')) for r, _, fs in os.walk('dist/01GATE_Player') for f in fs]; zf.close()"
+          python -m PyInstaller `
+            --noconfirm --clean --windowed --onefile `
+            --name 01GATE_Player-Setup-x64 `
+            --icon assets/01gate_player.ico `
+            --add-data "payload.zip;." `
+            --exclude-module PyQt6 `
+            --exclude-module tkinter `
+            --exclude-module unittest `
+            --exclude-module pydoc `
+            --exclude-module email `
+            --exclude-module http `
+            --exclude-module xml `
+            setup_bootstrap.py
+          Move-Item -Force "dist/01GATE_Player-Setup-x64.exe" "01GATE_Player-Setup-x64.exe"
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:
           name: 01GATE_Player-Windows-x64
           path: |
-            01GATE_Player-Windows-x64.zip
             01GATE_Player-Setup-x64.exe
+            01GATE_Player-Windows-x64.zip
+            01GATE_Player-Source-Setup.zip
 
   build-macos:
     name: Build macOS (Apple Silicon)

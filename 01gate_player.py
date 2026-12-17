@@ -6642,7 +6642,8 @@ class SetupWorker(QThread):
     def run(self):
         staging_dir = os.path.join(tempfile.gettempdir(), f"01gate_setup_stage_{os.getpid()}")
         try:
-            py_exe = self._python_exe()
+            is_frozen = getattr(sys, "frozen", False)
+            py_exe = "" if is_frozen else self._python_exe()
             self.progress.emit(6, "Closing running instances of 01GATE Player...")
             self.log_line.emit(f"Install dir: {self.install_dir}")
             _request_running_player_quit()
@@ -6651,7 +6652,28 @@ class SetupWorker(QThread):
             final_ico = os.path.join(self.install_dir, "01gate_player.ico")
             shutil.copy2(self.ico_path, final_ico)
 
-            if self.install_codecs:
+            if is_frozen:
+                src_root = os.path.dirname(os.path.abspath(sys.executable))
+                self.progress.emit(28, f"Installing {APP_NAME} files...")
+                self.log_line.emit(f"Source bundle: {src_root}")
+                if os.path.normcase(os.path.abspath(src_root)) != os.path.normcase(os.path.abspath(self.install_dir)):
+                    old_internal = os.path.join(self.install_dir, "_internal")
+                    if os.path.isdir(old_internal):
+                        shutil.rmtree(old_internal, ignore_errors=True)
+                    entries = os.listdir(src_root)
+                    total = max(1, len(entries))
+                    for idx, entry in enumerate(entries, start=1):
+                        src_e = os.path.join(src_root, entry)
+                        dst_e = os.path.join(self.install_dir, entry)
+                        if os.path.isdir(src_e):
+                            shutil.copytree(src_e, dst_e, dirs_exist_ok=True)
+                        else:
+                            shutil.copy2(src_e, dst_e)
+                        self.progress.emit(28 + int(52 * idx / total), f"Copying {entry}...")
+                target_app = os.path.join(self.install_dir, f"{APP_EXE_BASENAME}.exe")
+                is_exe = True
+                self.progress.emit(82, "Files installed.")
+            elif self.install_codecs:
                 self.progress.emit(16, "Checking universal FFmpeg codec pack...")
                 has_ff = find_ffmpeg_exe() is not None
                 if not has_ff:
@@ -6660,7 +6682,7 @@ class SetupWorker(QThread):
                     if rc != 0:
                         self.log_line.emit("Warning: failed to download imageio-ffmpeg; continuing with built-in codecs.")
 
-            if self.build_exe:
+            if not is_frozen and self.build_exe:
                 self.progress.emit(28, "Checking PyInstaller...")
                 rc_chk = self._run_cmd([py_exe, "-c", "import PyInstaller"])
                 if rc_chk != 0:
@@ -6721,7 +6743,7 @@ class SetupWorker(QThread):
 
                 target_app = os.path.join(self.install_dir, f"{APP_EXE_BASENAME}.exe")
                 is_exe = True
-            else:
+            elif not is_frozen:
                 self.progress.emit(55, "Copying 01GATE Player files...")
                 dst_py = os.path.join(self.install_dir, APP_SCRIPT_NAME)
                 if os.path.normcase(self.source_script) != os.path.normcase(dst_py):
@@ -6741,8 +6763,10 @@ class SetupWorker(QThread):
                 is_exe = False
 
             self.progress.emit(86, "Creating shortcuts...")
-            pyw_exe = os.path.join(os.path.dirname(py_exe), "pythonw.exe")
-            script_launcher = pyw_exe if os.path.exists(pyw_exe) else py_exe
+            script_launcher = ""
+            if not is_exe and py_exe:
+                pyw_exe = os.path.join(os.path.dirname(py_exe), "pythonw.exe")
+                script_launcher = pyw_exe if os.path.exists(pyw_exe) else py_exe
 
             if self.create_desktop:
                 desktop_lnk = os.path.join(_windows_desktop_dir(), f"{APP_NAME}.lnk")
@@ -8207,6 +8231,10 @@ class ApexSetupWizard(_GlassWizardBase):
             cb.setFixedHeight(24)
             card_lay.addWidget(cb)
 
+        if getattr(sys, "frozen", False):
+            self.cb_exe.hide()
+            self.cb_codecs.hide()
+
         self.body_layout.addWidget(self.options_card)
 
         self.progress_box = QWidget()
@@ -8309,6 +8337,7 @@ class ApexSetupWizard(_GlassWizardBase):
         btn_row.addWidget(self.btn_install)
         btn_row.addWidget(self.btn_finish)
         self.body_layout.addLayout(btn_row)
+        self._sync_wizard_height()
 
     def _browse_dir(self):
         chosen = QFileDialog.getExistingDirectory(self, f"Choose {APP_NAME} install folder", self.dir_edit.text())
@@ -8318,12 +8347,13 @@ class ApexSetupWizard(_GlassWizardBase):
             self.dir_edit.setText(chosen)
 
     def _sync_wizard_height(self):
+        frozen = getattr(sys, "frozen", False)
         if not self.options_card.isVisible():
             h = 445 if self.log_view.isVisible() else 345
         elif self.progress_box.isVisible():
-            h = 708 if self.log_view.isVisible() else 606
+            h = (648 if frozen else 708) if self.log_view.isVisible() else (546 if frozen else 606)
         else:
-            h = 535
+            h = 475 if frozen else 535
         self.setFixedSize(self.width(), h)
 
     def _toggle_details(self):

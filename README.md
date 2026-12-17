@@ -14,6 +14,22 @@
 
 ---
 
+## Download v1.01 (Direct Links)
+
+Pick the version for your OS — all binaries are compiled reproducibly from source via GitHub Actions:
+
+| Platform | Direct Download | What It Does |
+| :--- | :--- | :--- |
+| **Windows Installer (Recommended)** | [**`01GATE_Player-Setup-x64.exe`**](https://github.com/01gate-dev/01gate-player/releases/download/v1.01/01GATE_Player-Setup-x64.exe) | **No Python required.** Launches the native green Liquid Glass Setup Wizard, installs without admin rights, creates Start Menu & Desktop shortcuts, registers file associations, and opens Windows Default Apps. |
+| **Windows Source + Setup `.bat`** | [**`01GATE_Player-Source-Setup.zip`**](https://github.com/01gate-dev/01gate-player/releases/download/v1.01/01GATE_Player-Source-Setup.zip) | **~370 KB source archive.** Extract and double-click `01GATE_Player_Setup.bat` — automatically installs Python dependencies & builds `01GATE_Player.exe` locally via the Liquid Glass Setup Wizard (requires Python 3.10+). |
+| **Windows Portable** | [**`01GATE_Player-Windows-x64.zip`**](https://github.com/01gate-dev/01gate-player/releases/download/v1.01/01GATE_Player-Windows-x64.zip) | **No installation.** Extract anywhere and run `01GATE_Player.exe` directly. |
+| **macOS (Apple Silicon)** | [**`01GATE_Player-macOS-arm64.zip`**](https://github.com/01gate-dev/01gate-player/releases/download/v1.01/01GATE_Player-macOS-arm64.zip) | Extract `01GATE Player.app` to `/Applications`. First launch (unsigned): `xattr -cr "/Applications/01GATE Player.app"`. |
+| **Linux (x86_64)** | [**`01GATE_Player-Linux-x86_64.tar.gz`**](https://github.com/01gate-dev/01gate-player/releases/download/v1.01/01GATE_Player-Linux-x86_64.tar.gz) | Extract and run `./01GATE_Player/01GATE_Player`. |
+
+*(All release files & SHA details: **[GitHub Releases v1.01](https://github.com/01gate-dev/01gate-player/releases/tag/v1.01)** · Official page: **[01gate.com/guides/soft/01gate-player/](https://01gate.com/guides/soft/01gate-player/)**)*
+
+---
+
 ## Highlights
 
 - **True Liquid Glass UI:** Four distinct glass finishes — glossy `LIQUID`, ultra-clean `CLEAR`, milky satin `FROSTED`, and smoked `DEEP` — plus a live **10%–100% Opacity Slider** popover (from crystal-clear glass to completely solid) with zero drag lag. Native Windows DWM Acrylic blur on Windows, smooth software Liquid Glass on macOS and Linux.
@@ -63,19 +79,19 @@
 ## Installation
 
 ### Option 1 — Prebuilt Releases (No Python Required)
-Download the installer or archive for your OS from **[Releases](https://github.com/01gate-dev/01gate-player/releases)** (built automatically from source via GitHub Actions):
+Direct downloads from **[Release v1.01](https://github.com/01gate-dev/01gate-player/releases/tag/v1.01)** (built automatically from source via GitHub Actions):
 
-- **Windows Installer (`01GATE_Player-Setup-x64.exe`) — Recommended:** Standard Windows setup wizard (no admin rights required). Installs into `%LOCALAPPDATA%\Programs\01GATE Player`, creates Start Menu & Desktop shortcuts, registers video & audio file associations automatically, and adds a clean *Installed Apps* uninstaller.
-- **Windows Portable (`01GATE_Player-Windows-x64.zip`):** Extract and run `01GATE_Player.exe` with no installation. Optional: run `01GATE_Player.exe --register-all` to register video & audio formats in Windows Default Apps.
-- **macOS (`01GATE_Player-macOS-arm64.zip`):** Extract and move `01GATE Player.app` to `/Applications`. Because open-source builds are unsigned, if macOS warns about an unidentified developer on first launch, run once in Terminal:
+- **Windows Installer — Recommended:** [**`01GATE_Player-Setup-x64.exe`**](https://github.com/01gate-dev/01gate-player/releases/download/v1.01/01GATE_Player-Setup-x64.exe) — launches the native green Liquid Glass Setup Wizard (no admin rights, no Python required). Installs into `%LOCALAPPDATA%\Programs\01GATE Player`, creates Start Menu & Desktop shortcuts, registers video & audio file associations, opens Windows Default Apps, and adds a clean *Installed Apps* uninstaller.
+- **Windows Portable:** [**`01GATE_Player-Windows-x64.zip`**](https://github.com/01gate-dev/01gate-player/releases/download/v1.01/01GATE_Player-Windows-x64.zip) — extract and run `01GATE_Player.exe` with no installation. Optional: run `01GATE_Player.exe --setup` to install or `01GATE_Player.exe --register-all` to register file associations.
+- **macOS (Apple Silicon):** [**`01GATE_Player-macOS-arm64.zip`**](https://github.com/01gate-dev/01gate-player/releases/download/v1.01/01GATE_Player-macOS-arm64.zip) — extract and move `01GATE Player.app` to `/Applications`. Because open-source builds are unsigned, if macOS warns about an unidentified developer on first launch, run once in Terminal:
   ```bash
   xattr -cr "/Applications/01GATE Player.app"
   ```
-- **Linux (`01GATE_Player-Linux-x86_64.tar.gz`):** Extract and run `./01GATE_Player/01GATE_Player`.
+- **Linux (x86_64):** [**`01GATE_Player-Linux-x86_64.tar.gz`**](https://github.com/01gate-dev/01gate-player/releases/download/v1.01/01GATE_Player-Linux-x86_64.tar.gz) — extract and run `./01GATE_Player/01GATE_Player`.
 
-### Option 2 — Install from Source (Windows GUI Setup)
+### Option 2 — Build & Install From Source (Windows `.bat` Setup)
 1. Install [Python 3.10+](https://www.python.org/downloads/) (*check "Add Python to PATH"*).
-2. Double-click **`01GATE_Player_Setup.bat`** — the graphical Liquid Glass Setup Wizard installs dependencies, builds a standalone `01GATE_Player.exe`, creates shortcuts, and registers file associations.
+2. Download [**`01GATE_Player-Source-Setup.zip`**](https://github.com/01gate-dev/01gate-player/releases/download/v1.01/01GATE_Player-Source-Setup.zip), extract it, and double-click **`01GATE_Player_Setup.bat`** — the graphical Liquid Glass Setup Wizard automatically installs dependencies, builds a standalone `01GATE_Player.exe`, creates shortcuts, and registers file associations.
 
 ### Option 3 — Run Directly with Python (Windows / macOS / Linux)
 ```bash
