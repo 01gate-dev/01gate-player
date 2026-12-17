@@ -1,0 +1,3 @@
+PyQt6>=6.5.0
+# Optional universal FFmpeg fallback codec pack (isolated, does not touch system codecs):
+imageio-ffmpeg>=0.5.1

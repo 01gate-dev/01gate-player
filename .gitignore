@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+env/
+
+# PyInstaller build artifacts
+build/
+dist/
+*.spec
+
+# Runtime logs & local exports
+*.log
+*.ico
+state.json
+
+# Internal agent deployment & promo guide (do not push to public repo)
+AGENT_DEPLOY_AND_PROMO_GUIDE.md
