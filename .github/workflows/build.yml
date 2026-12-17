@@ -91,7 +91,7 @@ jobs:
           name: 01GATE_Player-Windows-x64
           path: |
             01GATE_Player-Windows-x64.zip
-            release_installer/01GATE_Player-Setup-x64.exe
+            01GATE_Player-Setup-x64.exe
 
   build-macos:
     name: Build macOS (Apple Silicon)
