@@ -6342,6 +6342,15 @@ def _default_install_dir() -> str:
     return os.path.join(os.path.expanduser("~"), APP_NAME)
 
 
+def _is_temp_staging_dir(path: str) -> bool:
+    try:
+        norm = os.path.normcase(os.path.abspath(path))
+        tmp = os.path.normcase(os.path.abspath(tempfile.gettempdir()))
+        return norm.startswith(tmp + os.sep) or "01gate_setup_sfx_" in norm
+    except Exception:
+        return False
+
+
 def _get_existing_install_dir() -> Optional[str]:
     if sys.platform == "win32":
         try:
@@ -6349,10 +6358,16 @@ def _get_existing_install_dir() -> Optional[str]:
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, UNINSTALL_REG_KEY, 0, winreg.KEY_READ) as k:
                 val, _ = winreg.QueryValueEx(k, "InstallLocation")
                 if isinstance(val, str) and val.strip():
-                    return os.path.abspath(val.strip())
+                    reg_dir = os.path.abspath(val.strip())
+                    if os.path.isdir(reg_dir) and not _is_temp_staging_dir(reg_dir):
+                        return reg_dir
         except Exception:
             pass
+    if getattr(sys, "frozen", False):
+        return None
     cand = _app_base_dir()
+    if _is_temp_staging_dir(cand):
+        return None
     if os.path.exists(os.path.join(cand, f"{APP_EXE_BASENAME}.exe")) or os.path.exists(
         os.path.join(cand, f"Uninstall_{APP_EXE_BASENAME}.bat")
     ):
