@@ -28,6 +28,10 @@ Pick the version for your OS — all binaries are compiled reproducibly from sou
 
 *(All release files & SHA details: **[GitHub Releases v1.01](https://github.com/01gate-dev/01gate-player/releases/tag/v1.01)** · Official page: **[01gate.com/guides/soft/01gate-player/](https://01gate.com/guides/soft/01gate-player/)**)*
 
+<p align="center">
+  <img src="assets/screenshot.png" alt="01GATE Player — Liquid Glass UI" width="820" />
+</p>
+
 ---
 
 ## Highlights
