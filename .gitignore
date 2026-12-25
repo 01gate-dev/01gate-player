@@ -19,3 +19,4 @@ state.json
 
 # Internal agent deployment & promo guide (do not push to public repo)
 AGENT_DEPLOY_AND_PROMO_GUIDE.md
+RELEASE_NOTES_v1.45.md

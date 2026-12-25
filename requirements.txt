@@ -1,3 +1,4 @@
 PyQt6>=6.5.0
-# Optional universal FFmpeg fallback codec pack (isolated, does not touch system codecs):
+python-mpv>=1.0.7
+# Optional universal FFmpeg fallback codec pack (used only if libmpv is unavailable):
 imageio-ffmpeg>=0.5.1

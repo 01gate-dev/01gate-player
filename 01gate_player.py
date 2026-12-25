@@ -1,10 +1,10 @@
-from __future__ import annotations
-
 import ctypes
 import datetime
 import faulthandler
 import hashlib
 import json
+import locale
+import math
 import os
 import shutil
 import struct
@@ -16,15 +16,20 @@ import time
 import traceback
 from typing import Dict, List, Optional, Tuple
 
-# Disable Qt6 FFmpeg D3D11/DXVA hardware decoding on Windows to prevent driver crashes on video start.
-os.environ.setdefault("QT_FFMPEG_DECODING_HW_DEVICE_TYPES", "")
-os.environ.setdefault("QT_DISABLE_HW_TEXTURES_CONVERSION", "1")
+# Enable GPU hardware video decoding (D3D11VA on Windows) for smooth 4K playback;
+# pass --sw-decode or set 01GATE_SW_DECODE=1 to force software decoding on legacy drivers.
+_FORCE_SW_DECODE = ("--sw-decode" in sys.argv) or (os.environ.get("01GATE_SW_DECODE", "").strip() == "1")
+if _FORCE_SW_DECODE:
+    os.environ["QT_FFMPEG_DECODING_HW_DEVICE_TYPES"] = ""
+    os.environ["QT_DISABLE_HW_TEXTURES_CONVERSION"] = "1"
+elif sys.platform == "win32":
+    os.environ.setdefault("QT_FFMPEG_DECODING_HW_DEVICE_TYPES", "d3d11va")
 
 APP_NAME = "01GATE Player"
 APP_SHORT_NAME = "01GATE"
 APP_EXE_BASENAME = "01GATE_Player"
 APP_SCRIPT_NAME = "01gate_player.py"
-APP_VERSION = "1.01"
+APP_VERSION = "1.45"
 APP_USER_MODEL_ID = "01GATE.Player.Media.1"
 IPC_SERVER_NAME = "01GATE_Player_SingleInstance_v1"
 
@@ -120,7 +125,7 @@ def _glass_surface_factor(mode: str, opacity_pct: int) -> float:
     return _interp_opacity_curve(opacity_pct, 0.38, 0.50, 1.00)
 
 
-# --- 01GATE Player Color Theme Collection (34 themes across 7 families) ---
+# --- 01GATE Player Color Theme Collection (36 themes across 7 families) ---
 COLOR_THEME_GROUPS = (
     ("GREENS", ("racing", "mint_01gate", "menthol", "emerald", "forest")),
     ("BLUES", ("tiffany", "petronas", "glacier", "sky_blue", "cobalt")),
@@ -128,7 +133,7 @@ COLOR_THEME_GROUPS = (
     ("PINKS", ("hot_pink", "sakura", "rose_quartz", "berry_pink", "cyber_pink")),
     ("PURPLES", ("lavender", "amethyst", "ultraviolet", "orchid")),
     ("NEONS", ("neon_mint", "neon_cyan", "neon_lime", "neon_magenta", "cyber_yellow")),
-    ("MONOCHROME", ("pitch_black", "graphite", "silver", "obsidian", "mocha")),
+    ("MONOCHROME", ("pitch_black", "black_orange", "pure_white", "graphite", "silver", "obsidian", "mocha")),
 )
 
 COLOR_THEME_ORDER = tuple(
@@ -407,6 +412,34 @@ COLOR_THEMES: Dict[str, Dict] = {
         "text_muted": "#9CA2AA",
         "text_title": "#D0D4DA",
     },
+    "black_orange": {
+        "label": "BLACK ORANGE",
+        "swatch": "#FF6B1A",
+        "swatch_bg": "#121418",
+        "accent": (28, 30, 34),
+        "accent_hi": (78, 82, 90),
+        "slider_accent": (232, 84, 10),
+        "slider_accent_hi": (255, 134, 34),
+        "surface": (11, 12, 14),
+        "deep": (3, 3, 4),
+        "acrylic_bgr": 0x060606,
+        "pip_border_bgr": 0x001A58B8,
+        "text_muted": "#A2A7B0",
+        "text_title": "#ECEFF4",
+    },
+    "pure_white": {
+        "label": "PURE WHITE",
+        "is_light": True,
+        "swatch": "#FFFFFF",
+        "accent": (84, 98, 118),
+        "accent_hi": (132, 148, 170),
+        "surface": (248, 250, 253),
+        "deep": (228, 234, 242),
+        "acrylic_bgr": 0xF2EEF0,
+        "pip_border_bgr": 0x00D8D2CC,
+        "text_muted": "#55606E",
+        "text_title": "#141921",
+    },
     "graphite": {
         "label": "GRAPHITE GRAY",
         "swatch": "#8E96A0",
@@ -563,6 +596,10 @@ def _get_theme(theme_id: Optional[str]) -> Dict:
     return COLOR_THEMES[_normalize_color_theme(theme_id)]
 
 
+def _is_light_theme(theme_id: Optional[str]) -> bool:
+    return bool(_get_theme(theme_id).get("is_light", False))
+
+
 def _mix_rgb(c1: Tuple[int, int, int], c2: Tuple[int, int, int], t: float) -> Tuple[int, int, int]:
     t = max(0.0, min(1.0, t))
     return (
@@ -594,7 +631,7 @@ def _app_base_dir() -> str:
 
 
 def _app_data_dir() -> str:
-    r"""Persistent user data folder (%LOCALAPPDATA%GATE Player), migrating legacy APEX state if present."""
+    r"""Persistent user data folder (%LOCALAPPDATA%\01GATE Player), migrating legacy APEX state if present."""
     if sys.platform == "win32":
         root = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
         path = os.path.join(root, APP_NAME)
@@ -619,8 +656,14 @@ def _resolve_log_path() -> str:
     """Store 01gate_player_errors.log next to the executable/script, or in AppData if read-only."""
     try:
         candidate = os.path.join(_app_base_dir(), "01gate_player_errors.log")
+        existed = os.path.exists(candidate)
         with open(candidate, "a", encoding="utf-8"):
             pass
+        if not existed:
+            try:
+                os.remove(candidate)
+            except OSError:
+                pass
         return candidate
     except Exception:
         return os.path.join(_app_data_dir(), "01gate_player_errors.log")
@@ -661,7 +704,11 @@ def show_error_dialog(title: str, message: str) -> None:
             return
         except Exception:
             pass
-    sys.stderr.write(f"{title}\n{message}\n")
+    if sys.stderr is not None:
+        try:
+            sys.stderr.write(f"{title}\n{message}\n")
+        except Exception:
+            pass
 
 
 def find_ffmpeg_exe() -> Optional[str]:
@@ -676,11 +723,13 @@ def find_ffmpeg_exe() -> Optional[str]:
 
 
 _trim_log_if_huge()
-try:
-    _fault_log_handle = open(LOG_PATH, "a", encoding="utf-8", errors="replace")
-    faulthandler.enable(_fault_log_handle)
-except Exception:
-    _fault_log_handle = None
+_fault_log_handle = None
+if sys.platform != "win32" or "--debug-crash" in sys.argv:
+    try:
+        _fault_log_handle = open(LOG_PATH, "a", encoding="utf-8", errors="replace")
+        faulthandler.enable(_fault_log_handle, all_threads=True)
+    except Exception:
+        _fault_log_handle = None
 
 
 def _global_excepthook(exc_type, exc_value, exc_tb):
@@ -702,6 +751,7 @@ try:
         QBuffer,
         QEvent,
         QIODevice,
+        QObject,
         QPoint,
         QPointF,
         QRect,
@@ -724,6 +774,7 @@ try:
         QFont,
         QIcon,
         QImage,
+        QAction,
         QKeySequence,
         QLinearGradient,
         QPainter,
@@ -732,9 +783,11 @@ try:
         QPixmap,
         QPolygonF,
         QRadialGradient,
+        QRegion,
         QShortcut,
+        QSurfaceFormat,
     )
-    from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer
+    from PyQt6.QtMultimedia import QAudioOutput, QMediaMetaData, QMediaPlayer
     from PyQt6.QtMultimediaWidgets import QGraphicsVideoItem
     from PyQt6.QtWidgets import (
         QAbstractItemView,
@@ -752,6 +805,7 @@ try:
         QListWidget,
         QListWidgetItem,
         QMainWindow,
+        QMenu,
         QPlainTextEdit,
         QProgressBar,
         QPushButton,
@@ -761,6 +815,18 @@ try:
         QWidget,
     )
     try:
+        from PyQt6.QtCore import QLocale
+    except Exception:
+        QLocale = None  # type: ignore[assignment]
+    try:
+        from PyQt6.QtCore import QLockFile
+    except Exception:
+        QLockFile = None  # type: ignore[assignment]
+    try:
+        from PyQt6.QtOpenGLWidgets import QOpenGLWidget
+    except Exception:
+        QOpenGLWidget = None  # type: ignore[assignment]
+    try:
         from PyQt6.QtNetwork import QLocalServer, QLocalSocket
     except Exception:
         QLocalServer = None  # type: ignore[assignment]
@@ -768,6 +834,1153 @@ try:
 except Exception:
     show_error_dialog(f"{APP_NAME} — Import Error", traceback.format_exc())
     sys.exit(1)
+
+_APP_FILTERED_EVENTS = frozenset((
+    QEvent.Type.MouseMove,
+    QEvent.Type.MouseButtonPress,
+    QEvent.Type.MouseButtonRelease,
+    QEvent.Type.Leave,
+))
+
+# --- Optional libmpv GPU Video Engine (Windows zero-copy Direct3D 11 wid; OpenGL FBO fallback/macOS/Linux) ---
+_FORCE_QT_BACKEND = ("--qt-backend" in sys.argv) or (os.environ.get("01GATE_QT_BACKEND", "").strip() == "1")
+_FORCE_OPENGL_BACKEND = (
+    ("--opengl-backend" in sys.argv)
+    or (os.environ.get("01GATE_OPENGL_BACKEND", "").strip() == "1")
+    or (os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen")
+)
+
+
+_MPV_INIT_REASON = "ok"
+
+
+def _libmpv_search_dirs(extra_dirs: Tuple[str, ...] = ()) -> List[str]:
+    dirs: List[str] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    base = _app_base_dir()
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    for d in (meipass, base, os.path.join(base, "_internal"), script_dir, *extra_dirs):
+        if d and os.path.isdir(d) and d not in dirs:
+            dirs.append(d)
+    return dirs
+
+
+def _find_libmpv_dll(extra_dirs: Tuple[str, ...] = ()) -> Optional[str]:
+    """Locate libmpv-2.dll / mpv-2.dll next to the script, executable, or PyInstaller _internal dir."""
+    if sys.platform != "win32":
+        return None
+    for d in _libmpv_search_dirs(extra_dirs):
+        for fname in ("libmpv-2.dll", "mpv-2.dll", "mpv-1.dll"):
+            p = os.path.join(d, fname)
+            if os.path.isfile(p):
+                return p
+    return None
+
+
+def _find_bundled_libmpv_unix() -> Optional[str]:
+    """Locate bundled libmpv shared library next to the app or inside PyInstaller _MEIPASS on macOS/Linux."""
+    if sys.platform == "darwin":
+        names = ("libmpv.2.dylib", "libmpv.1.dylib", "libmpv.dylib")
+    elif sys.platform != "win32":
+        names = ("libmpv.so.2", "libmpv.so.1", "libmpv.so")
+    else:
+        return None
+    for d in _libmpv_search_dirs():
+        for fname in names:
+            p = os.path.join(d, fname)
+            if os.path.isfile(p):
+                return p
+    return None
+
+
+def _try_import_mpv():
+    global _MPV_INIT_REASON
+    if _FORCE_QT_BACKEND:
+        _MPV_INIT_REASON = "forced-qt"
+        return None
+    bundled_unix_lib: Optional[str] = None
+    if sys.platform == "win32":
+        for d in _libmpv_search_dirs():
+            if d not in os.environ.get("PATH", ""):
+                os.environ["PATH"] = d + os.pathsep + os.environ.get("PATH", "")
+            if hasattr(os, "add_dll_directory"):
+                try:
+                    os.add_dll_directory(d)
+                except Exception:
+                    pass
+    else:
+        bundled_unix_lib = _find_bundled_libmpv_unix()
+        env_key = "DYLD_FALLBACK_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH"
+        for d in _libmpv_search_dirs():
+            cur_env = os.environ.get(env_key, "")
+            if d not in cur_env.split(os.pathsep):
+                os.environ[env_key] = f"{d}{os.pathsep}{cur_env}" if cur_env else d
+
+    orig_find_lib = None
+    ctypes_util_mod = None
+    if bundled_unix_lib:
+        try:
+            import ctypes.util as _ctypes_util
+            ctypes_util_mod = _ctypes_util
+            orig_find_lib = _ctypes_util.find_library
+
+            def _patched_find_library(name, _orig=orig_find_lib, _bundled=bundled_unix_lib):
+                if name in ("mpv", "libmpv"):
+                    return _bundled
+                return _orig(name)
+
+            _ctypes_util.find_library = _patched_find_library
+        except Exception:
+            orig_find_lib = None
+            ctypes_util_mod = None
+    try:
+        import mpv as _mpv_mod
+        _MPV_INIT_REASON = "ok"
+        return _mpv_mod
+    except Exception as exc:
+        _MPV_INIT_REASON = f"{type(exc).__name__}: {exc}"
+        return None
+    finally:
+        if ctypes_util_mod is not None and orig_find_lib is not None:
+            ctypes_util_mod.find_library = orig_find_lib
+
+
+_MPV_MODULE = _try_import_mpv()
+MPV_D3D11_WID_AVAILABLE = (_MPV_MODULE is not None) and (sys.platform == "win32") and (not _FORCE_OPENGL_BACKEND)
+MPV_AVAILABLE = (_MPV_MODULE is not None) and (MPV_D3D11_WID_AVAILABLE or (QOpenGLWidget is not None))
+if _MPV_MODULE is not None and not MPV_AVAILABLE:
+    _MPV_INIT_REASON = "QOpenGLWidget unavailable"
+
+
+class _MpvTrackMeta:
+    """QMediaMetaData-compatible wrapper for libmpv track dictionaries."""
+
+    def __init__(self, track_dict: Dict):
+        self._lang = str(track_dict.get("lang") or "").strip()
+        self._title = str(track_dict.get("title") or "").strip()
+
+    def value(self, key):
+        if key == QMediaMetaData.Key.Language:
+            return self._lang or None
+        if key == QMediaMetaData.Key.Title:
+            return self._title or None
+        return None
+
+    def stringValue(self, key) -> str:
+        if key == QMediaMetaData.Key.Title:
+            return self._title
+        if key == QMediaMetaData.Key.Language:
+            return self._lang
+        return ""
+
+
+class _MpvAudioOutputProxy:
+    """QAudioOutput-compatible proxy forwarding volume/mute to MpvMediaBackend."""
+
+    def __init__(self, backend: "MpvMediaBackend"):
+        self._backend = backend
+
+    def setVolume(self, vol: float) -> None:
+        self._backend._set_mpv_volume(vol)
+
+    def setMuted(self, muted: bool) -> None:
+        self._backend._set_mpv_muted(muted)
+
+
+if QOpenGLWidget is not None:
+    class MpvOpenGLWidget(QOpenGLWidget):
+        """Hardware-accelerated OpenGL FBO video surface for libmpv (zero-copy D3D11/Vulkan/Metal)."""
+
+        _frameReady = pyqtSignal()
+
+        def __init__(self, parent=None):
+            super().__init__(parent)
+            try:
+                fmt = QSurfaceFormat(self.format())
+                fmt.setDepthBufferSize(0)
+                fmt.setStencilBufferSize(0)
+                fmt.setSamples(0)
+                fmt.setAlphaBufferSize(0)
+                self.setFormat(fmt)
+            except Exception:
+                pass
+            try:
+                self.setUpdateBehavior(QOpenGLWidget.UpdateBehavior.PartialUpdate)
+            except Exception:
+                pass
+            self._mpv = None
+            self._ctx = None
+            self._proc_fn = None
+            self._bound_gl_ctx = None
+            self._update_pending = False
+            self._has_new_frame = False
+            self._did_render_frame = False
+            self._resize_paused = False
+            self._supports_nonblock_render = True
+            self._last_render_key: Optional[Tuple[int, int, int]] = None
+            self._gl_renderer = ""
+            self._render_frame_count = 0
+            self._render_fps_t0 = time.monotonic()
+            self._last_render_fps = 0.0
+            self._frameReady.connect(self._consume_frame_update, Qt.ConnectionType.QueuedConnection)
+            self.frameSwapped.connect(self._on_frame_swapped)
+            self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
+            self.setMouseTracking(True)
+
+        def attach_mpv(self, mpv_instance) -> None:
+            self._mpv = mpv_instance
+            if self.isValid() and self._ctx is None:
+                self.makeCurrent()
+                self._init_render_context()
+                self.doneCurrent()
+
+        def _init_render_context(self) -> None:
+            if self._mpv is None or self._ctx is not None or _MPV_MODULE is None:
+                return
+            gl_ctx = self.context()
+            if gl_ctx is None:
+                return
+
+            def _get_proc_address(_ctx_ptr, name):
+                if isinstance(name, bytes):
+                    addr = gl_ctx.getProcAddress(name)
+                else:
+                    addr = gl_ctx.getProcAddress(str(name).encode("utf-8"))
+                return int(addr) if addr is not None else 0
+
+            self._proc_fn = _MPV_MODULE.MpvGlGetProcAddressFn(_get_proc_address)
+            self._ctx = _MPV_MODULE.MpvRenderContext(
+                self._mpv,
+                "opengl",
+                opengl_init_params={"get_proc_address": self._proc_fn},
+            )
+            self._ctx.update_cb = self._on_mpv_frame_update
+            if not self._gl_renderer:
+                try:
+                    fn_addr = gl_ctx.getProcAddress(b"glGetString")
+                    if fn_addr:
+                        _gl_get_str = ctypes.CFUNCTYPE(ctypes.c_char_p, ctypes.c_uint)(int(fn_addr))
+                        raw_ren = _gl_get_str(0x1F01)  # GL_RENDERER
+                        if raw_ren:
+                            self._gl_renderer = raw_ren.decode("utf-8", errors="replace").strip()
+                except Exception:
+                    pass
+            if self._bound_gl_ctx is not gl_ctx:
+                self._bound_gl_ctx = gl_ctx
+                try:
+                    gl_ctx.aboutToBeDestroyed.connect(self._free_render_ctx)
+                except Exception:
+                    pass
+            self.update()
+
+        def invalidate_frame_cache(self, repaint: bool = False) -> None:
+            self._last_render_key = None
+            if repaint and not self._resize_paused:
+                self.update()
+
+        def set_resize_paused(self, paused: bool) -> None:
+            p = bool(paused)
+            if self._resize_paused == p:
+                return
+            self._resize_paused = p
+            if not p:
+                self._update_pending = False
+                self._has_new_frame = False
+                self._last_render_key = None
+                self.update()
+
+        def _on_mpv_frame_update(self) -> None:
+            if self._resize_paused or self._update_pending:
+                return
+            self._update_pending = True
+            try:
+                self._frameReady.emit()
+            except RuntimeError:
+                self._update_pending = False
+
+        def _consume_frame_update(self) -> None:
+            self._update_pending = False
+            if self._resize_paused or self._ctx is None:
+                return
+            needs_render = True
+            try:
+                needs_render = bool(self._ctx.update())
+            except Exception:
+                needs_render = True
+            if needs_render:
+                self._has_new_frame = True
+                self.update()
+
+        def _on_frame_swapped(self) -> None:
+            if self._did_render_frame and self._ctx is not None:
+                self._did_render_frame = False
+                try:
+                    self._ctx.report_swap()
+                except Exception:
+                    pass
+
+        def initializeGL(self) -> None:
+            self._last_render_key = None
+            self._init_render_context()
+
+        def resizeGL(self, w: int, h: int) -> None:
+            self._last_render_key = None
+            super().resizeGL(w, h)
+
+        def showEvent(self, event) -> None:
+            self._last_render_key = None
+            super().showEvent(event)
+
+        def _render_to_fbo(self, fbo_dict: Dict, nonblock: bool = False) -> None:
+            if nonblock and self._supports_nonblock_render:
+                try:
+                    self._ctx.render(
+                        flip_y=True,
+                        block_for_target_time=False,
+                        opengl_fbo=fbo_dict,
+                    )
+                    return
+                except Exception:
+                    self._supports_nonblock_render = False
+            try:
+                self._ctx.render(flip_y=True, opengl_fbo=fbo_dict)
+            except Exception:
+                pass
+
+        def paintGL(self) -> None:
+            self._update_pending = False
+            if self._resize_paused or self._ctx is None:
+                return
+            dpr = float(self.devicePixelRatioF() or 1.0)
+            w = max(1, int(round(self.width() * dpr)))
+            h = max(1, int(round(self.height() * dpr)))
+            fbo_id = int(self.defaultFramebufferObject())
+            render_key = (w, h, fbo_id)
+            if self._has_new_frame:
+                self._has_new_frame = False
+                self._did_render_frame = True
+                # Keep default block_for_target_time=True for video frames so libmpv paces strictly to video FPS
+                # instead of spin-rendering between presentation timestamps.
+                self._render_to_fbo({"w": w, "h": h, "fbo": fbo_id}, nonblock=False)
+                self._last_render_key = render_key
+                self._render_frame_count += 1
+                now = time.monotonic()
+                dt = now - self._render_fps_t0
+                if dt >= 2.0:
+                    self._last_render_fps = self._render_frame_count / dt
+                    self._render_frame_count = 0
+                    self._render_fps_t0 = now
+                return
+            # PartialUpdate preserves the existing FBO across UI repaints (slider ticks, hover, OSD):
+            # skip redundant 4K GPU renders when neither a new video frame nor a size/FBO change occurred.
+            if self._last_render_key == render_key:
+                return
+            self._render_to_fbo({"w": w, "h": h, "fbo": fbo_id}, nonblock=True)
+            self._last_render_key = render_key
+
+        def _free_render_ctx(self) -> None:
+            self._last_render_key = None
+            ctx, self._ctx = self._ctx, None
+            if ctx is None:
+                return
+            try:
+                self.makeCurrent()
+                ctx.free()
+            except Exception:
+                pass
+            finally:
+                try:
+                    self.doneCurrent()
+                except Exception:
+                    pass
+
+        def cleanup(self) -> None:
+            self._bound_gl_ctx = None
+            self._free_render_ctx()
+            self._mpv = None
+            self._proc_fn = None
+else:
+    MpvOpenGLWidget = None  # type: ignore[assignment]
+
+
+class MpvD3D11Window(QWidget):
+    """Opaque native Win32 surface for zero-copy libmpv Direct3D 11 rendering (vo=gpu, gpu-api=d3d11, hwdec=d3d11va)."""
+
+    def __init__(self):
+        super().__init__(None)
+        self.setWindowFlags(
+            Qt.WindowType.Tool
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_NativeWindow, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_PaintOnScreen, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._hwnd = 0
+        self._rgn_key: Optional[Tuple[int, int, int]] = None
+        self._dwm_corner_pref: Optional[int] = None
+        self._is_topmost = False
+        self._is_shown = False
+        self._has_video_frames = False
+        self._hwnd = int(self.winId())
+        self._configure_win32_window()
+
+    @property
+    def hwnd(self) -> int:
+        return self._hwnd
+
+    def paintEngine(self):
+        return None
+
+    def _configure_win32_window(self) -> None:
+        if sys.platform != "win32" or not self._hwnd:
+            return
+        try:
+            gwl_ex = -20
+            ex = int(_user32.GetWindowLongW(self._hwnd, gwl_ex))
+            ex = (ex | 0x00000080 | 0x08000000) & ~(0x00040000 | 0x00080000)
+            _user32.SetWindowLongW(self._hwnd, gwl_ex, ex)
+            # Disable DWM drop shadow & colored border so only the Glass shell casts a shadow
+            nc_disabled = ctypes.c_int(1)  # DWMNCRP_DISABLED
+            _dwmapi.DwmSetWindowAttribute(self._hwnd, 2, ctypes.byref(nc_disabled), ctypes.sizeof(nc_disabled))
+            if sys.getwindowsversion().build >= 22000:
+                bcol = ctypes.c_uint(0xFFFFFFFE)  # DWMWA_COLOR_NONE
+                _dwmapi.DwmSetWindowAttribute(self._hwnd, 34, ctypes.byref(bcol), ctypes.sizeof(bcol))
+            _user32.ShowWindow(self._hwnd, 0)  # SW_HIDE initially
+        except Exception as exc:
+            log_event("WARN", f"MpvD3D11Window Win32 setup warning: {exc}")
+
+    def nativeEvent(self, eventType, message):
+        if sys.platform == "win32" and eventType == b"windows_generic_MSG":
+            try:
+                msg = wintypes.MSG.from_address(int(message))
+                if msg.message == 0x0014:  # WM_ERASEBKGND
+                    if not self._has_video_frames and msg.wParam:
+                        rc = wintypes.RECT()
+                        if _user32.GetClientRect(self._hwnd, ctypes.byref(rc)):
+                            _user32.FillRect(wintypes.HDC(msg.wParam), ctypes.byref(rc), _DARK_BG_BRUSH)
+                    return True, 1
+                if msg.message == 0x0021:  # WM_MOUSEACTIVATE
+                    return True, 3  # MA_NOACTIVATE
+            except Exception:
+                pass
+        return False, 0
+
+    def mark_frames_active(self, active: bool) -> None:
+        self._has_video_frames = bool(active)
+
+    def sync_behind(
+        self,
+        main_hwnd: int,
+        vx: int,
+        vy: int,
+        vw: int,
+        vh: int,
+        corner_radius_px: int = 0,
+        use_dwm_round: bool = False,
+        topmost: bool = False,
+        visible: bool = True,
+        force_zorder: bool = False,
+    ) -> None:
+        if sys.platform != "win32" or not self._hwnd:
+            return
+        if not visible or vw <= 1 or vh <= 1:
+            if self._is_shown:
+                try:
+                    _user32.ShowWindow(self._hwnd, 0)  # SW_HIDE
+                except Exception:
+                    pass
+                self._is_shown = False
+            return
+
+        try:
+            # Update Win11 DWM corner preference (PiP uses native rounded corners; Fullscreen/windowed DONOTROUND)
+            if sys.getwindowsversion().build >= 22000:
+                pref_val = 2 if use_dwm_round else 1
+                if pref_val != self._dwm_corner_pref:
+                    self._dwm_corner_pref = pref_val
+                    pref_c = ctypes.c_int(pref_val)
+                    _dwmapi.DwmSetWindowAttribute(self._hwnd, 33, ctypes.byref(pref_c), ctypes.sizeof(pref_c))
+
+            # Update native GDI rounded region for windowed rounded video (or Win10 PiP)
+            r_px = max(0, int(corner_radius_px))
+            rgn_key = (vw, vh, r_px)
+            if rgn_key != self._rgn_key:
+                self._rgn_key = rgn_key
+                if r_px > 1:
+                    diam = min(vw, vh, r_px * 2)
+                    hrgn = _gdi32.CreateRoundRectRgn(0, 0, vw + 1, vh + 1, diam, diam)
+                    if hrgn:
+                        if not _user32.SetWindowRgn(self._hwnd, hrgn, True):
+                            _gdi32.DeleteObject(hrgn)
+                else:
+                    _user32.SetWindowRgn(self._hwnd, None, True)
+
+            # Match Z-band (TOPMOST vs NOTOPMOST) before inserting directly below main_hwnd
+            if topmost != self._is_topmost or force_zorder:
+                self._is_topmost = topmost
+                band = ctypes.c_void_p(-1 if topmost else -2)  # HWND_TOPMOST / HWND_NOTOPMOST
+                _user32.SetWindowPos(self._hwnd, band, 0, 0, 0, 0, 0x0002 | 0x0001 | 0x0010)
+
+            flags = 0x0010 | 0x0200  # SWP_NOACTIVATE | SWP_NOOWNERZORDER
+            if not self._is_shown:
+                flags |= 0x0040  # SWP_SHOWWINDOW
+            _user32.SetWindowPos(
+                self._hwnd,
+                ctypes.c_void_p(int(main_hwnd)),
+                int(vx),
+                int(vy),
+                int(vw),
+                int(vh),
+                flags,
+            )
+            self._is_shown = True
+        except Exception as exc:
+            log_event("WARN", f"MpvD3D11Window sync failed: {exc}")
+
+    def hide_surface(self) -> None:
+        if sys.platform == "win32" and self._hwnd and self._is_shown:
+            try:
+                _user32.ShowWindow(self._hwnd, 0)  # SW_HIDE
+            except Exception:
+                pass
+            self._is_shown = False
+
+    def cleanup(self) -> None:
+        self.hide_surface()
+        self._has_video_frames = False
+        try:
+            self.close()
+            self.deleteLater()
+        except Exception:
+            pass
+
+
+class MpvMediaBackend(QObject):
+    """Drop-in QMediaPlayer-compatible backend powered by libmpv with GPU hardware decoding."""
+
+    positionChanged = pyqtSignal(int)
+    durationChanged = pyqtSignal(int)
+    playbackStateChanged = pyqtSignal(object)
+    mediaStatusChanged = pyqtSignal(object)
+    hasVideoChanged = pyqtSignal(bool)
+    errorOccurred = pyqtSignal(object, str)
+    seekableChanged = pyqtSignal(bool)
+
+    _sig_pos = pyqtSignal(int, int)
+    _sig_dur = pyqtSignal(int, int)
+    _sig_pause = pyqtSignal(bool, int)
+    _sig_eof = pyqtSignal(bool, int)
+    _sig_seekable = pyqtSignal(bool, int)
+    _sig_loaded = pyqtSignal(int)
+    _sig_error = pyqtSignal(str, int)
+
+    def __init__(self, parent=None, wid: Optional[int] = None):
+        super().__init__(parent)
+        try:
+            locale.setlocale(locale.LC_NUMERIC, "C")
+        except Exception:
+            pass
+
+        self._is_d3d11_wid = bool(wid is not None and sys.platform == "win32")
+        _force_hwdec_safe = ("--hwdec-safe" in sys.argv) or (os.environ.get("01GATE_HWDEC_SAFE", "").strip() == "1")
+        if _FORCE_SW_DECODE:
+            hwdec_mode = "no"
+        elif _force_hwdec_safe:
+            hwdec_mode = "auto-safe"
+        elif self._is_d3d11_wid:
+            # True zero-copy D3D11VA decoding directly into D3D11 swapchain (Intel/AMD/NVIDIA)
+            hwdec_mode = "d3d11va"
+        else:
+            hwdec_mode = "auto"
+
+        self._bg_color = "#020503"
+        if self._is_d3d11_wid:
+            # High-quality zero-copy D3D11 rendering: spline36 scaling + 16-bit internal FBO + auto dithering
+            # (~0-0.4% extra GPU vs profile=fast on D3D11, sharper than bilinear and banding-free on gradients).
+            self._mpv = _MPV_MODULE.MPV(
+                wid=int(wid),
+                vo="gpu",
+                gpu_api="d3d11",
+                hwdec=hwdec_mode,
+                hwdec_codecs="all",
+                load_scripts=False,
+                keep_open="yes",
+                idle="yes",
+                ytdl=False,
+                audio_display="no",
+                osc=False,
+                osd_level=0,
+                input_default_bindings=False,
+                input_vo_keyboard=False,
+                input_cursor=False,
+                cursor_autohide="no",
+            )
+            extra_opts = (
+                ("background", "color"),
+                ("background-color", "#020503"),
+                ("d3d11-flip", "yes"),
+                ("scale", "spline36"),
+                ("dscale", "spline36"),
+                ("cscale", "spline36"),
+                ("correct-downscaling", "yes"),
+                ("linear-downscaling", "yes"),
+                ("fbo-format", "rgba16f"),
+                ("dither-depth", "auto"),
+                ("deband", "no"),
+                ("interpolation", "no"),
+                ("temporal-dither", "no"),
+                ("video-sync", "audio"),
+            )
+        else:
+            self._mpv = _MPV_MODULE.MPV(
+                vo="libmpv",
+                hwdec=hwdec_mode,
+                hwdec_codecs="all",
+                profile="fast",
+                load_scripts=False,
+                keep_open="yes",
+                idle="yes",
+                ytdl=False,
+                audio_display="no",
+                osc=False,
+                osd_level=0,
+            )
+            extra_opts = (
+                ("fbo-format", "rgba8"),
+                ("opengl-pbo", "no"),
+                ("vd-lavc-dr", "yes"),
+                ("dither-depth", "no"),
+                ("deband", "no"),
+                ("interpolation", "no"),
+                ("temporal-dither", "no"),
+                ("video-sync", "audio"),
+            )
+        for _opt, _val in extra_opts:
+            try:
+                self._mpv[_opt] = _val
+            except Exception:
+                pass
+        self._audio_proxy = _MpvAudioOutputProxy(self)
+        self._video_widget = None
+
+        self._pos_ms = 0
+        self._last_pos_emit_ms = -1000
+        self._last_pos_emit_t = 0.0
+        self._dur_ms = 0
+        self._state = QMediaPlayer.PlaybackState.StoppedState
+        self._status = QMediaPlayer.MediaStatus.NoMedia
+        self._seekable = False
+        self._has_video = False
+        self._load_gen = 0
+        self._eof_emitted = False
+        self._video_w = 0
+        self._video_h = 0
+        self._audio_tracks: List[Tuple[int, _MpvTrackMeta]] = []
+        self._sub_tracks: List[Tuple[int, _MpvTrackMeta]] = []
+        self._active_aid = -1
+        self._active_sid = -1
+
+        self._sig_pos.connect(self._on_pos_main, Qt.ConnectionType.QueuedConnection)
+        self._sig_dur.connect(self._on_dur_main, Qt.ConnectionType.QueuedConnection)
+        self._sig_pause.connect(self._on_pause_main, Qt.ConnectionType.QueuedConnection)
+        self._sig_eof.connect(self._on_eof_main, Qt.ConnectionType.QueuedConnection)
+        self._sig_seekable.connect(self._on_seekable_main, Qt.ConnectionType.QueuedConnection)
+        self._sig_loaded.connect(self._on_file_loaded_main, Qt.ConnectionType.QueuedConnection)
+        self._sig_error.connect(self._on_error_main, Qt.ConnectionType.QueuedConnection)
+
+        self._mpv.observe_property("time-pos", self._cb_time_pos)
+        self._mpv.observe_property("duration", self._cb_duration)
+        self._mpv.observe_property("pause", self._cb_pause)
+        self._mpv.observe_property("eof-reached", self._cb_eof)
+        self._mpv.observe_property("seekable", self._cb_seekable)
+
+        @self._mpv.event_callback("file-loaded")
+        def _on_loaded(_evt):
+            try:
+                self._sig_loaded.emit(self._load_gen)
+            except RuntimeError:
+                pass
+
+        @self._mpv.event_callback("end-file")
+        def _on_end_file(evt):
+            err_msg = self._extract_end_file_error(evt)
+            if err_msg:
+                try:
+                    self._sig_error.emit(err_msg, self._load_gen)
+                except RuntimeError:
+                    pass
+
+    def audio_output_proxy(self) -> _MpvAudioOutputProxy:
+        return self._audio_proxy
+
+    def _set_mpv_volume(self, vol: float) -> None:
+        try:
+            self._mpv.volume = max(0.0, min(150.0, float(vol) * 100.0))
+        except Exception:
+            pass
+
+    def _set_mpv_muted(self, muted: bool) -> None:
+        try:
+            self._mpv.mute = bool(muted)
+        except Exception:
+            pass
+
+    def _cb_time_pos(self, _name, val):
+        if val is not None:
+            ms = max(0, int(round(float(val) * 1000.0)))
+            now = time.monotonic()
+            if abs(ms - self._last_pos_emit_ms) >= 240 or (now - self._last_pos_emit_t) >= 0.25:
+                self._last_pos_emit_ms = ms
+                self._last_pos_emit_t = now
+                try:
+                    self._sig_pos.emit(ms, self._load_gen)
+                except RuntimeError:
+                    pass
+
+    def _cb_duration(self, _name, val):
+        if val is not None:
+            try:
+                self._sig_dur.emit(max(0, int(round(float(val) * 1000.0))), self._load_gen)
+            except RuntimeError:
+                pass
+
+    def _cb_pause(self, _name, val):
+        if val is not None:
+            try:
+                self._sig_pause.emit(bool(val), self._load_gen)
+            except RuntimeError:
+                pass
+
+    @staticmethod
+    def _extract_end_file_error(evt) -> Optional[str]:
+        """Return an error string if an mpv end-file event terminated with reason=error, else None."""
+        try:
+            reason = None
+            err_code = 0
+            if isinstance(evt, dict):
+                ev_data = evt.get("event_data") if isinstance(evt.get("event_data"), dict) else evt
+                reason = ev_data.get("reason")
+                err_code = ev_data.get("error", ev_data.get("file_error", 0))
+            else:
+                as_dict = getattr(evt, "as_dict", None)
+                if callable(as_dict):
+                    d = as_dict()
+                    if isinstance(d, dict):
+                        ev_data = d.get("event_data") if isinstance(d.get("event_data"), dict) else d
+                        reason = ev_data.get("reason")
+                        err_code = ev_data.get("error", ev_data.get("file_error", 0))
+                if reason is None:
+                    data_obj = getattr(evt, "data", None)
+                    if data_obj is not None:
+                        if hasattr(data_obj, "contents"):
+                            try:
+                                data_obj = data_obj.contents
+                            except Exception:
+                                pass
+                        reason = getattr(data_obj, "reason", None)
+                        err_code = getattr(data_obj, "error", 0)
+            if isinstance(reason, bytes):
+                reason_str = reason.decode("utf-8", errors="replace").lower()
+            elif isinstance(reason, str):
+                reason_str = reason.lower()
+            else:
+                reason_str = ""
+            # MPV_END_FILE_REASON_ERROR == 4
+            if reason == 4 or reason_str == "error":
+                if isinstance(err_code, bytes):
+                    err_code = err_code.decode("utf-8", errors="replace")
+                return f"libmpv failed to open/decode media (error={err_code})"
+        except Exception:
+            pass
+        return None
+
+    def _cb_eof(self, _name, val):
+        if val is not None:
+            try:
+                self._sig_eof.emit(bool(val), self._load_gen)
+            except RuntimeError:
+                pass
+
+    def _cb_seekable(self, _name, val):
+        if val is not None:
+            try:
+                self._sig_seekable.emit(bool(val), self._load_gen)
+            except RuntimeError:
+                pass
+
+    def _on_pos_main(self, ms: int, gen: int) -> None:
+        if gen != self._load_gen or self._status == QMediaPlayer.MediaStatus.NoMedia:
+            return
+        self._pos_ms = ms
+        self.positionChanged.emit(ms)
+
+    def _on_dur_main(self, ms: int, gen: int) -> None:
+        if gen != self._load_gen or self._status == QMediaPlayer.MediaStatus.NoMedia:
+            return
+        self._dur_ms = ms
+        self.durationChanged.emit(ms)
+
+    def _on_pause_main(self, paused: bool, gen: int) -> None:
+        if gen != self._load_gen or self._status == QMediaPlayer.MediaStatus.NoMedia:
+            return
+        new_state = (
+            QMediaPlayer.PlaybackState.PausedState
+            if paused
+            else QMediaPlayer.PlaybackState.PlayingState
+        )
+        if new_state != self._state:
+            self._state = new_state
+            self.playbackStateChanged.emit(new_state)
+
+    def _on_eof_main(self, eof: bool, gen: int) -> None:
+        if gen != self._load_gen:
+            return
+        if not eof:
+            self._eof_emitted = False
+            return
+        if (not self._eof_emitted) and self._status == QMediaPlayer.MediaStatus.BufferedMedia:
+            self._eof_emitted = True
+            self._status = QMediaPlayer.MediaStatus.EndOfMedia
+            self.mediaStatusChanged.emit(self._status)
+            if self._state != QMediaPlayer.PlaybackState.PausedState:
+                try:
+                    self._mpv.pause = True
+                except Exception:
+                    pass
+                self._state = QMediaPlayer.PlaybackState.PausedState
+                self.playbackStateChanged.emit(self._state)
+
+    def _on_error_main(self, err_msg: str, gen: int) -> None:
+        if gen != self._load_gen or self._status == QMediaPlayer.MediaStatus.NoMedia:
+            return
+        self._status = QMediaPlayer.MediaStatus.InvalidMedia
+        self._state = QMediaPlayer.PlaybackState.StoppedState
+        self.playbackStateChanged.emit(self._state)
+        self.mediaStatusChanged.emit(self._status)
+        self.errorOccurred.emit(QMediaPlayer.Error.ResourceError, err_msg)
+
+    def _on_seekable_main(self, seekable: bool, gen: int) -> None:
+        if gen != self._load_gen or self._status == QMediaPlayer.MediaStatus.NoMedia:
+            return
+        self._seekable = seekable
+        self.seekableChanged.emit(seekable)
+
+    def _refresh_tracks(self) -> None:
+        self._audio_tracks = []
+        self._sub_tracks = []
+        self._active_aid = -1
+        self._active_sid = -1
+        has_vid = False
+        try:
+            tlist = self._mpv.track_list or []
+            for t in tlist:
+                ttype = t.get("type")
+                tid = int(t.get("id", 0))
+                if ttype == "video" and not t.get("albumart", False):
+                    has_vid = True
+                elif ttype == "audio":
+                    if t.get("selected"):
+                        self._active_aid = len(self._audio_tracks)
+                    self._audio_tracks.append((tid, _MpvTrackMeta(t)))
+                elif ttype == "sub":
+                    if t.get("selected"):
+                        self._active_sid = len(self._sub_tracks)
+                    self._sub_tracks.append((tid, _MpvTrackMeta(t)))
+        except Exception:
+            pass
+        if has_vid != self._has_video:
+            self._has_video = has_vid
+            self.hasVideoChanged.emit(has_vid)
+
+    def _log_video_stream_info(self, gen: int, retry: int = 0) -> None:
+        if gen != self._load_gen or self._status == QMediaPlayer.MediaStatus.NoMedia:
+            return
+        try:
+            vw = getattr(self._mpv, "width", 0) or self._video_w
+            vh = getattr(self._mpv, "height", 0) or self._video_h
+            if vw <= 0 or vh <= 0:
+                return
+            self._video_w = int(vw)
+            self._video_h = int(vh)
+            hw_raw = getattr(self._mpv, "hwdec_current", None)
+            pixfmt = getattr(self._mpv, "video_out_params", None)
+            pix_val = pixfmt.get("pixelformat") if isinstance(pixfmt, dict) else None
+            # At file-loaded time libmpv may not have decoded the first hardware frame yet,
+            # so hwdec-current can still be None/"no" for a brief moment. Re-check once after 120ms.
+            if (hw_raw in (None, "", "no")) and retry == 0:
+                QTimer.singleShot(120, lambda g=gen: self._log_video_stream_info(g, retry=1))
+                return
+            if hw_raw not in (None, "", "no"):
+                hw = str(hw_raw)
+            elif pix_val == "d3d11":
+                hw = "d3d11va"
+            else:
+                hw = "sw"
+            fps = getattr(self._mpv, "container_fps", None)
+            fps_s = f"@{float(fps):.2f}fps" if fps else ""
+            vcodec = getattr(self._mpv, "video_codec", None) or getattr(self._mpv, "video_format", None) or "?"
+            pix_s = f" | fmt={pix_val}" if pix_val else ""
+            vo_s = "vo=gpu(d3d11)" if self._is_d3d11_wid else "vo=libmpv(opengl)"
+            gl_ren = getattr(self._video_widget, "_gl_renderer", "") if self._video_widget is not None else ""
+            gl_s = f" | gl={gl_ren}" if gl_ren else ""
+            log_event("INFO", f"libmpv playing {vw}x{vh}{fps_s} | {vo_s} | codec={vcodec} | hwdec={hw}{pix_s}{gl_s}")
+        except Exception:
+            pass
+
+    def _on_file_loaded_main(self, gen: int) -> None:
+        if gen != self._load_gen or self._status == QMediaPlayer.MediaStatus.NoMedia:
+            return
+        self._eof_emitted = False
+        self._refresh_tracks()
+        try:
+            vw = getattr(self._mpv, "width", 0) or 0
+            vh = getattr(self._mpv, "height", 0) or 0
+            if vw > 0 and vh > 0:
+                self._video_w = int(vw)
+                self._video_h = int(vh)
+                if self._is_d3d11_wid and self._video_widget is not None and hasattr(self._video_widget, "mark_frames_active"):
+                    self._video_widget.mark_frames_active(True)
+                self._log_video_stream_info(gen, retry=0)
+        except Exception:
+            pass
+        if self._dur_ms <= 0:
+            try:
+                d_val = getattr(self._mpv, "duration", None)
+                if d_val is not None and float(d_val) > 0.0:
+                    self._dur_ms = max(0, int(round(float(d_val) * 1000.0)))
+                    self.durationChanged.emit(self._dur_ms)
+            except Exception:
+                pass
+        self._status = QMediaPlayer.MediaStatus.BufferedMedia
+        self.mediaStatusChanged.emit(self._status)
+        if not self._seekable:
+            self._seekable = True
+            self.seekableChanged.emit(True)
+
+    def setVideoOutput(self, widget) -> None:
+        if isinstance(widget, MpvD3D11Window):
+            self._video_widget = widget
+            return
+        if MpvOpenGLWidget is not None and isinstance(widget, MpvOpenGLWidget):
+            self._video_widget = widget
+            widget.attach_mpv(self._mpv)
+
+    def setSource(self, url: QUrl) -> None:
+        if url is None or url.isEmpty():
+            self.stop()
+            return
+        path = url.toLocalFile() if url.isLocalFile() else url.toString()
+        self._load_gen += 1
+        self._eof_emitted = False
+        self._pos_ms = 0
+        self._last_pos_emit_ms = -1000
+        self._last_pos_emit_t = 0.0
+        self._dur_ms = 0
+        self._seekable = False
+        self._has_video = False
+        self._video_w = 0
+        self._video_h = 0
+        self._status = QMediaPlayer.MediaStatus.LoadingMedia
+        self.mediaStatusChanged.emit(self._status)
+        if self._video_widget is not None and hasattr(self._video_widget, "invalidate_frame_cache"):
+            self._video_widget.invalidate_frame_cache(repaint=False)
+        try:
+            self._mpv.pause = False
+            self._mpv.play(path)
+            self._state = QMediaPlayer.PlaybackState.PlayingState
+            self.playbackStateChanged.emit(self._state)
+        except Exception as exc:
+            self._status = QMediaPlayer.MediaStatus.InvalidMedia
+            self.errorOccurred.emit(QMediaPlayer.Error.ResourceError, str(exc))
+
+    def play(self) -> None:
+        try:
+            if self._status == QMediaPlayer.MediaStatus.LoadingMedia:
+                self._mpv.pause = False
+                if self._state != QMediaPlayer.PlaybackState.PlayingState:
+                    self._state = QMediaPlayer.PlaybackState.PlayingState
+                    self.playbackStateChanged.emit(self._state)
+                return
+            at_eof = self._status == QMediaPlayer.MediaStatus.EndOfMedia
+            if not at_eof and self._status == QMediaPlayer.MediaStatus.BufferedMedia:
+                try:
+                    at_eof = bool(getattr(self._mpv, "eof_reached", False))
+                except Exception:
+                    at_eof = False
+            if at_eof:
+                self._eof_emitted = False
+                self._pos_ms = 0
+                self._last_pos_emit_ms = -1000
+                self._last_pos_emit_t = 0.0
+                self._status = QMediaPlayer.MediaStatus.BufferedMedia
+                self._mpv.seek(0.0, reference="absolute")
+            self._mpv.pause = False
+            self._state = QMediaPlayer.PlaybackState.PlayingState
+            self.playbackStateChanged.emit(self._state)
+        except Exception:
+            pass
+
+    def pause(self) -> None:
+        try:
+            self._mpv.pause = True
+            self._state = QMediaPlayer.PlaybackState.PausedState
+            self.playbackStateChanged.emit(self._state)
+        except Exception:
+            pass
+
+    def stop(self) -> None:
+        self._load_gen += 1
+        self._eof_emitted = False
+        try:
+            self._mpv.command("stop")
+        except Exception:
+            pass
+        self._pos_ms = 0
+        self._dur_ms = 0
+        self._seekable = False
+        self._has_video = False
+        self._video_w = 0
+        self._video_h = 0
+        self._status = QMediaPlayer.MediaStatus.NoMedia
+        self._state = QMediaPlayer.PlaybackState.StoppedState
+        if self._video_widget is not None:
+            if hasattr(self._video_widget, "invalidate_frame_cache"):
+                self._video_widget.invalidate_frame_cache(repaint=True)
+            elif hasattr(self._video_widget, "mark_frames_active"):
+                self._video_widget.mark_frames_active(False)
+        self.playbackStateChanged.emit(self._state)
+
+    def setPosition(self, pos_ms: int) -> None:
+        try:
+            self._mpv.seek(max(0.0, float(pos_ms) / 1000.0), reference="absolute")
+            self._pos_ms = max(0, int(pos_ms))
+            self._last_pos_emit_ms = -1000
+            self._last_pos_emit_t = 0.0
+            self._eof_emitted = False
+            if self._status == QMediaPlayer.MediaStatus.EndOfMedia:
+                self._status = QMediaPlayer.MediaStatus.BufferedMedia
+        except Exception:
+            pass
+
+    def position(self) -> int:
+        return self._pos_ms
+
+    def duration(self) -> int:
+        return self._dur_ms
+
+    def playbackState(self):
+        return self._state
+
+    def mediaStatus(self):
+        return self._status
+
+    def isSeekable(self) -> bool:
+        return self._seekable
+
+    def setPlaybackRate(self, rate: float) -> None:
+        try:
+            self._mpv.speed = max(0.25, min(4.0, float(rate)))
+        except Exception:
+            pass
+
+    def audioTracks(self) -> List[_MpvTrackMeta]:
+        self._refresh_tracks()
+        return [m for _, m in self._audio_tracks]
+
+    def activeAudioTrack(self) -> int:
+        return self._active_aid
+
+    def setActiveAudioTrack(self, index: int) -> None:
+        self._refresh_tracks()
+        if 0 <= index < len(self._audio_tracks):
+            tid = self._audio_tracks[index][0]
+            try:
+                self._mpv.aid = tid
+                self._active_aid = index
+            except Exception:
+                pass
+
+    def subtitleTracks(self) -> List[_MpvTrackMeta]:
+        self._refresh_tracks()
+        return [m for _, m in self._sub_tracks]
+
+    def activeSubtitleTrack(self) -> int:
+        return self._active_sid
+
+    def setActiveSubtitleTrack(self, index: int) -> None:
+        self._refresh_tracks()
+        try:
+            if index < 0:
+                self._mpv.sid = "no"
+                self._active_sid = -1
+            elif 0 <= index < len(self._sub_tracks):
+                self._mpv.sid = self._sub_tracks[index][0]
+                self._active_sid = index
+        except Exception:
+            pass
+
+    def set_background_color(self, hex_color: str) -> None:
+        col = str(hex_color or "#000000")
+        if col == self._bg_color:
+            return
+        self._bg_color = col
+        try:
+            self._mpv["background-color"] = col
+        except Exception:
+            pass
+
+    def native_video_size(self) -> QSizeF:
+        if self._video_w > 0 and self._video_h > 0:
+            return QSizeF(float(self._video_w), float(self._video_h))
+        try:
+            w = self._mpv.width
+            h = self._mpv.height
+            if w and h and w > 0 and h > 0:
+                self._video_w = int(w)
+                self._video_h = int(h)
+                return QSizeF(float(w), float(h))
+        except Exception:
+            pass
+        return QSizeF(0.0, 0.0)
+
+    def shutdown(self) -> None:
+        self._load_gen += 1
+        self._status = QMediaPlayer.MediaStatus.NoMedia
+        self._eof_emitted = False
+        for prop_name, cb in (
+            ("time-pos", self._cb_time_pos),
+            ("duration", self._cb_duration),
+            ("pause", self._cb_pause),
+            ("eof-reached", self._cb_eof),
+            ("seekable", self._cb_seekable),
+        ):
+            try:
+                self._mpv.unobserve_property(prop_name, cb)
+            except Exception:
+                pass
+        if self._is_d3d11_wid:
+            # In wid mode, terminate libmpv FIRST so D3D11 releases its swapchain while HWND is still valid
+            try:
+                self._mpv.terminate()
+            except Exception:
+                pass
+            if self._video_widget is not None:
+                self._video_widget.cleanup()
+                self._video_widget = None
+        else:
+            if self._video_widget is not None:
+                self._video_widget.cleanup()
+                self._video_widget = None
+            try:
+                self._mpv.terminate()
+            except Exception:
+                pass
+
 
 
 def _qt_message_handler(mode, context, message):
@@ -795,6 +2008,7 @@ PREFER_FFMPEG_EXTENSIONS = {".ape", ".wv", ".rmvb", ".dts", ".vob", ".f4v"}
 MEDIA_EXTENSIONS = AUDIO_EXTENSIONS | VIDEO_EXTENSIONS
 TRACK_NAME_ROLE = Qt.ItemDataRole.UserRole + 1
 TRACK_IS_VIDEO_ROLE = Qt.ItemDataRole.UserRole + 2
+TRACK_ACTIVE_ROLE = Qt.ItemDataRole.UserRole + 3
 
 
 def format_time(ms: int) -> str:
@@ -825,6 +2039,10 @@ class ResumeStore:
         self.data: Dict = {"volume": 100, "glass_mode": DEFAULT_GLASS_MODE, "glass_opacity": DEFAULT_GLASS_OPACITY, "color_theme": DEFAULT_COLOR_THEME, "auto_pip": True, "pip_corner": 0, "pip_rect": None, "positions": {}}
         self._load()
 
+    @staticmethod
+    def _is_int(val) -> bool:
+        return isinstance(val, int) and not isinstance(val, bool)
+
     def _load(self) -> None:
         try:
             if os.path.exists(self.state_path):
@@ -832,13 +2050,13 @@ class ResumeStore:
                     raw = json.load(f)
                 if isinstance(raw, dict):
                     vol = raw.get("volume", 100)
-                    if isinstance(vol, int):
+                    if self._is_int(vol):
                         self.data["volume"] = max(0, min(100, vol))
                     gm = raw.get("glass_mode")
                     if isinstance(gm, str):
                         self.data["glass_mode"] = _normalize_glass_mode(gm)
                     go = raw.get("glass_opacity")
-                    if isinstance(go, int):
+                    if self._is_int(go):
                         self.data["glass_opacity"] = max(10, min(100, go))
                     ct = raw.get("color_theme")
                     if isinstance(ct, str):
@@ -847,10 +2065,10 @@ class ResumeStore:
                     if isinstance(ap, bool):
                         self.data["auto_pip"] = ap
                     pc = raw.get("pip_corner")
-                    if isinstance(pc, int) and 0 <= pc <= 3:
+                    if self._is_int(pc) and 0 <= pc <= 3:
                         self.data["pip_corner"] = pc
                     pip_r = raw.get("pip_rect")
-                    if isinstance(pip_r, list) and len(pip_r) == 4 and all(isinstance(v, int) for v in pip_r):
+                    if isinstance(pip_r, list) and len(pip_r) == 4 and all(self._is_int(v) for v in pip_r):
                         self.data["pip_rect"] = pip_r
                     positions = raw.get("positions")
                     if isinstance(positions, dict):
@@ -859,6 +2077,7 @@ class ResumeStore:
             log_event("WARN", f"Failed to read state.json: {exc}")
 
     def _save(self) -> None:
+        tmp_path = f"{self.state_path}.{os.getpid()}.tmp"
         try:
             positions = self.data.get("positions", {})
             if len(positions) > self.MAX_ENTRIES:
@@ -872,11 +2091,15 @@ class ResumeStore:
             parent = os.path.dirname(self.state_path)
             if parent:
                 os.makedirs(parent, exist_ok=True)
-            tmp_path = self.state_path + ".tmp"
             with open(tmp_path, "w", encoding="utf-8") as f:
                 json.dump(self.data, f, ensure_ascii=False, indent=2)
             os.replace(tmp_path, self.state_path)
         except Exception as exc:
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
             log_event("WARN", f"Failed to write state.json: {exc}")
 
     @staticmethod
@@ -905,9 +2128,9 @@ class ResumeStore:
             return None
         pos = entry.get("pos")
         dur = entry.get("dur", 0)
-        if not isinstance(pos, int) or pos < self.MIN_SAVE_POS_MS:
+        if not self._is_int(pos) or pos < self.MIN_SAVE_POS_MS:
             return None
-        if isinstance(dur, int) and dur > 0:
+        if self._is_int(dur) and dur > 0:
             end_margin = min(self.END_MARGIN_MS, int(dur * 0.06))
             if pos >= dur - end_margin or (pos / float(dur)) >= self.END_RATIO:
                 return None
@@ -936,22 +2159,27 @@ class ResumeStore:
             (position_ms / float(duration_ms)) >= self.END_RATIO
         )
         if is_near_end:
-            if key in positions:
-                del positions[key]
-                self._save()
+            self.clear_position(file_path)
             return
 
         if position_ms < self.MIN_SAVE_POS_MS:
             # Никогда не стираем ранее сохранённую позицию случайным нулём при stop()/закрытии —
             # стираем только если пользователь сам явно перемотал в самое начало
-            if allow_clear_start and key in positions:
-                del positions[key]
-                self._save()
+            if allow_clear_start:
+                self.clear_position(file_path)
             return
 
         prev = positions.get(key)
         if (not force) and isinstance(prev, dict) and abs(prev.get("pos", -99999) - position_ms) < 1500:
             return
+
+        if size > 0:
+            stale_keys = [
+                k for k, v in positions.items()
+                if k != key and isinstance(v, dict) and v.get("name") == name and v.get("size") == size
+            ]
+            for k in stale_keys:
+                del positions[k]
 
         positions[key] = {
             "path": os.path.abspath(file_path),
@@ -985,7 +2213,7 @@ class ResumeStore:
 
     def get_volume(self) -> int:
         val = self.data.get("volume", 100)
-        return max(0, min(100, int(val))) if isinstance(val, int) else 100
+        return max(0, min(100, int(val))) if self._is_int(val) else 100
 
     def set_volume(self, volume: int) -> None:
         v = max(0, min(100, int(volume)))
@@ -995,7 +2223,7 @@ class ResumeStore:
 
     def get_pip_rect(self) -> Optional[Tuple[int, int, int, int]]:
         r = self.data.get("pip_rect")
-        if isinstance(r, list) and len(r) == 4 and all(isinstance(v, int) for v in r):
+        if isinstance(r, list) and len(r) == 4 and all(self._is_int(v) for v in r):
             return (r[0], r[1], r[2], r[3])
         return None
 
@@ -1045,7 +2273,7 @@ class ResumeStore:
 
     def get_pip_corner(self) -> int:
         val = self.data.get("pip_corner", 0)
-        return int(val) if isinstance(val, int) and 0 <= val <= 3 else 0
+        return int(val) if self._is_int(val) and 0 <= val <= 3 else 0
 
     def set_pip_corner(self, corner: int) -> None:
         c = int(corner) % 4
@@ -1141,6 +2369,12 @@ def register_windows_associations(
 
     try:
         resolved_target = os.path.abspath(target_path) if target_path else None
+        _cand = resolved_target or (
+            os.path.abspath(sys.executable) if getattr(sys, "frozen", False) else os.path.abspath(__file__)
+        )
+        _tmp = os.path.normcase(os.path.abspath(tempfile.gettempdir())).rstrip("\\/") + os.sep
+        if os.path.normcase(_cand).startswith(_tmp):
+            return False, "Extract the app to a permanent folder first (running from Temp/zip preview)."
         if resolved_target and resolved_target.lower().endswith(".exe"):
             open_cmd = f'"{resolved_target}" "%1"'
             icon_ref = f'"{ico_override}",0' if ico_override else f'"{resolved_target}",0'
@@ -1171,13 +2405,33 @@ def register_windows_associations(
             icon_ref = f'"{ico_path}",0'
             app_reg_name = APP_SCRIPT_NAME
 
+        changed = False
+
         def _set_val(subkey: str, name: str, val: str, reg_type: int = winreg.REG_SZ) -> None:
+            nonlocal changed
+            try:
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, subkey, 0, winreg.KEY_QUERY_VALUE) as rk:
+                    cur_val, cur_type = winreg.QueryValueEx(rk, name)
+                    if cur_type == reg_type and cur_val == val:
+                        return
+            except OSError:
+                pass
             with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, subkey, 0, winreg.KEY_SET_VALUE) as k:
                 winreg.SetValueEx(k, name, 0, reg_type, val)
+            changed = True
 
         def _set_none(subkey: str, name: str) -> None:
+            nonlocal changed
+            try:
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, subkey, 0, winreg.KEY_QUERY_VALUE) as rk:
+                    _cur_val, cur_type = winreg.QueryValueEx(rk, name)
+                    if cur_type == winreg.REG_NONE:
+                        return
+            except OSError:
+                pass
             with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, subkey, 0, winreg.KEY_SET_VALUE) as k:
                 winreg.SetValueEx(k, name, 0, winreg.REG_NONE, b"")
+            changed = True
 
         _set_val(r"Software\Classes\01GATEPlayer.Video", "", "01GATE Player Video")
         _set_val(r"Software\Classes\01GATEPlayer.Video", "FriendlyTypeName", "01GATE Player Video")
@@ -1219,10 +2473,13 @@ def register_windows_associations(
                 _set_val(rf"{cap_key}\MIMEAssociations", mime, "01GATEPlayer.Audio")
 
         _set_val(r"Software\RegisteredApplications", APP_NAME, cap_key)
-        _win_notify_shell_assoc_changed()
-        log_event("INFO", f"Registered Windows file associations (include_audio={include_audio}, cmd={open_cmd})")
+        if changed:
+            _win_notify_shell_assoc_changed()
+            log_event("INFO", f"Registered Windows file associations (include_audio={include_audio}, cmd={open_cmd})")
+        else:
+            log_event("INFO", f"Windows file associations unchanged; preserved existing defaults (cmd={open_cmd})")
 
-        if open_settings:
+        if open_settings and sys.platform == "win32":
             try:
                 os.startfile(f"ms-settings:defaultapps?registeredAppUser={APP_NAME}")
             except Exception:
@@ -1308,23 +2565,57 @@ def _send_to_existing_instance(paths: List[str]) -> bool:
     return _send_ipc_payload({"paths": paths})
 
 
+def _other_player_running() -> bool:
+    """Return True if another 01GATE_Player.exe process is still running on Windows."""
+    if sys.platform != "win32":
+        return False
+    try:
+        res = subprocess.run(
+            [
+                "tasklist",
+                "/FI",
+                f"IMAGENAME eq {APP_EXE_BASENAME}.exe",
+                "/FI",
+                f"PID ne {os.getpid()}",
+                "/FO",
+                "CSV",
+                "/NH",
+            ],
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            creationflags=0x08000000,
+            timeout=3,
+        )
+        return f'"{APP_EXE_BASENAME.lower()}.exe"' in (res.stdout or "").lower()
+    except Exception:
+        return False
+
+
 def _request_running_player_quit() -> None:
-    """Gracefully close any running 01GATE Player instance without touching the current installer."""
-    _send_ipc_payload({"cmd": "quit"})
-    time.sleep(0.35)
+    """Gracefully close any running 01GATE Player instance, waiting up to ~3s before taskkill /F."""
+    sent = _send_ipc_payload({"cmd": "quit"})
     if sys.platform == "win32":
-        try:
-            my_pid = os.getpid()
-            subprocess.run(
-                ["taskkill", "/F", "/FI", f"IMAGENAME eq {APP_EXE_BASENAME}.exe", "/FI", f"PID ne {my_pid}"],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=0x08000000,
-                timeout=4,
-            )
-        except Exception:
-            pass
+        if sent or _other_player_running():
+            for _ in range(12):  # up to ~3.0s for clean position/settings save & mpv shutdown
+                time.sleep(0.25)
+                if not _other_player_running():
+                    return
+        if _other_player_running():
+            try:
+                my_pid = os.getpid()
+                subprocess.run(
+                    ["taskkill", "/F", "/FI", f"IMAGENAME eq {APP_EXE_BASENAME}.exe", "/FI", f"PID ne {my_pid}"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=0x08000000,
+                    timeout=4,
+                )
+            except Exception:
+                pass
+    elif sent:
+        time.sleep(0.35)
 
 
 # --- Универсальный фоновый декодер через полный FFmpeg (запасной вариант для редких кодеков) ---
@@ -1343,9 +2634,19 @@ class CodecTranscodeWorker(QThread):
 
     def cancel(self):
         self._cancelled = True
-        if self._proc is not None:
+        proc = self._proc
+        if proc is not None:
             try:
-                self._proc.terminate()
+                proc.terminate()
+            except Exception:
+                pass
+
+    def force_kill(self):
+        self._cancelled = True
+        proc = self._proc
+        if proc is not None:
+            try:
+                proc.kill()
             except Exception:
                 pass
 
@@ -1405,7 +2706,8 @@ class CodecTranscodeWorker(QThread):
                     pass
                 self.finished_err.emit(self.src_path, err_txt)
         except Exception as exc:
-            self.finished_err.emit(self.src_path, str(exc))
+            if not self._cancelled:
+                self.finished_err.emit(self.src_path, str(exc))
 
 
 # --- Безопасный Win32 / DWM Acrylic Blur + мгновенный TopMost (без мигания окна) ---
@@ -1450,6 +2752,12 @@ if sys.platform == "win32":
     _user32.GetForegroundWindow.argtypes = []
     _user32.GetForegroundWindow.restype = wintypes.HWND
 
+    _user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+    _user32.GetAsyncKeyState.restype = ctypes.c_short
+
+    _user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+    _user32.GetSystemMetrics.restype = ctypes.c_int
+
     _dwmapi.DwmSetWindowAttribute.argtypes = [
         wintypes.HWND,
         wintypes.DWORD,
@@ -1457,6 +2765,38 @@ if sys.platform == "win32":
         wintypes.DWORD,
     ]
     _dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
+
+    _user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    _user32.GetWindowRect.restype = wintypes.BOOL
+
+    _user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    _user32.GetClientRect.restype = wintypes.BOOL
+
+    _user32.FillRect.argtypes = [wintypes.HDC, ctypes.POINTER(wintypes.RECT), wintypes.HBRUSH]
+    _user32.FillRect.restype = ctypes.c_int
+
+    _user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+    _user32.GetWindowLongW.restype = ctypes.c_long
+
+    _user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]
+    _user32.SetWindowLongW.restype = ctypes.c_long
+
+    _user32.SetWindowRgn.argtypes = [wintypes.HWND, wintypes.HRGN, wintypes.BOOL]
+    _user32.SetWindowRgn.restype = ctypes.c_int
+
+    _gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+    _gdi32.CreateRoundRectRgn.argtypes = [
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int
+    ]
+    _gdi32.CreateRoundRectRgn.restype = wintypes.HRGN
+
+    _gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+    _gdi32.DeleteObject.restype = wintypes.BOOL
+
+    _gdi32.CreateSolidBrush.argtypes = [wintypes.DWORD]
+    _gdi32.CreateSolidBrush.restype = wintypes.HBRUSH
+
+    _DARK_BG_BRUSH = _gdi32.CreateSolidBrush(0x00030502)  # BGR for #020503
 
     _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     _kernel32.SetThreadExecutionState.argtypes = [wintypes.DWORD]
@@ -1466,6 +2806,47 @@ if sys.platform == "win32":
 _ES_CONTINUOUS = 0x80000000
 _ES_SYSTEM_REQUIRED = 0x00000001
 _ES_DISPLAY_REQUIRED = 0x00000002
+
+
+def is_primary_mouse_button_down() -> bool:
+    """Reliably check whether primary mouse button is physically held down (even inside Windows modal resize loops)."""
+    if sys.platform == "win32":
+        try:
+            vk = 0x02 if _user32.GetSystemMetrics(23) else 0x01  # SM_SWAPBUTTON
+            return bool(_user32.GetAsyncKeyState(vk) & 0x8000)
+        except Exception:
+            pass
+    try:
+        return bool(QApplication.mouseButtons() & Qt.MouseButton.LeftButton)
+    except Exception:
+        return False
+
+
+def _build_rounded_rect_region(w: int, h: int, radius: float) -> QRegion:
+    """Fast scanline QRegion for rounded rectangle clipping (exact circle, ~25 rects, <0.05ms)."""
+    if w <= 0 or h <= 0:
+        return QRegion()
+    r = min(float(radius), w / 2.0, h / 2.0)
+    if r <= 0.5:
+        return QRegion(0, 0, w, h)
+    r_int = min(int(math.ceil(r)), h // 2)
+    reg = QRegion()
+    if h > 2 * r_int:
+        reg = reg.united(QRect(0, r_int, w, h - 2 * r_int))
+    for y in range(r_int):
+        dy = r - (y + 0.5)
+        if dy < r:
+            dx = int(math.ceil(r - math.sqrt(max(0.0, r * r - dy * dy))))
+        else:
+            dx = r_int
+        dx = max(0, min(dx, w // 2))
+        span = w - 2 * dx
+        if span > 0:
+            reg = reg.united(QRect(dx, y, span, 1))
+            bot_y = h - 1 - y
+            if bot_y != y:
+                reg = reg.united(QRect(dx, bot_y, span, 1))
+    return reg
 
 
 def set_windows_keep_awake(keep_display: bool, keep_system: bool) -> None:
@@ -1534,7 +2915,7 @@ def set_windows_acrylic_blur(
     try:
         build = sys.getwindowsversion().build
 
-        dark = ctypes.c_int(1)
+        dark = ctypes.c_int(0 if _is_light_theme(color_theme) else 1)
         _dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(dark), ctypes.sizeof(dark))
 
         if build >= 22000:
@@ -1564,6 +2945,7 @@ def set_windows_acrylic_blur(
 
 
 _WORDMARK_PIXMAP_CACHE: Optional[QPixmap] = None
+_WORDMARK_RENDER_CACHE: Dict[Tuple[int, int, Optional[str], bool], QPixmap] = {}
 
 
 def _resolve_logo_asset_path() -> Optional[str]:
@@ -1588,6 +2970,8 @@ def _theme_wordmark_tint(color_theme: str, brighten: bool = False) -> QColor:
     tid = _normalize_color_theme(color_theme)
     if tid == "pitch_black":
         col = QColor("#8E96A3")
+    elif _is_light_theme(tid):
+        return QColor("#0B0F15" if brighten else "#222A35")
     else:
         col = QColor(_get_theme(tid)["swatch"])
     if brighten:
@@ -1612,6 +2996,13 @@ def get_brand_wordmark_pixmap(
     if _WORDMARK_PIXMAP_CACHE.isNull():
         return QPixmap()
 
+    h_key = max(10, int(target_height))
+    op_key = int(round(max(0.1, min(1.0, float(opacity))) * 100))
+    cache_key = (h_key, op_key, color_theme, bool(brighten))
+    cached = _WORDMARK_RENDER_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
     work_pm = _WORDMARK_PIXMAP_CACHE
     if color_theme is not None:
         tinted = work_pm.copy()
@@ -1621,34 +3012,53 @@ def get_brand_wordmark_pixmap(
         p_tint = QPainter(tinted)
         p_tint.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceIn)
         p_tint.fillRect(0, 0, split_x, tinted.height(), tint_col)
+        if _is_light_theme(color_theme):
+            gate_col = QColor("#0E131B" if brighten else "#1C232E")
+            p_tint.fillRect(split_x, 0, tinted.width() - split_x, tinted.height(), gate_col)
         p_tint.end()
         work_pm = tinted
 
     scaled = work_pm.scaledToHeight(
-        max(10, int(target_height)),
+        h_key,
         Qt.TransformationMode.SmoothTransformation,
     )
     if opacity >= 0.99:
-        return scaled
-    faded = QPixmap(scaled.size())
-    faded.fill(Qt.GlobalColor.transparent)
-    p = QPainter(faded)
-    p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-    p.setOpacity(max(0.1, min(1.0, float(opacity))))
-    p.drawPixmap(0, 0, scaled)
-    p.end()
-    return faded
+        result = scaled
+    else:
+        faded = QPixmap(scaled.size())
+        faded.fill(Qt.GlobalColor.transparent)
+        p = QPainter(faded)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        p.setOpacity(max(0.1, min(1.0, float(opacity))))
+        p.drawPixmap(0, 0, scaled)
+        p.end()
+        result = faded
+
+    if len(_WORDMARK_RENDER_CACHE) > 96:
+        _WORDMARK_RENDER_CACHE.clear()
+    _WORDMARK_RENDER_CACHE[cache_key] = result
+    return result
 
 
 def create_app_icon(color_theme: str = DEFAULT_COLOR_THEME) -> QIcon:
     """Classic Liquid Glass Play-triangle icon used in Taskbar, Explorer, Shortcuts, and Setup."""
     th = _get_theme(color_theme)
-    c_top = _mix_rgb(th["surface"], th["accent_hi"], 0.35)
-    c_mid = _mix_rgb(th["deep"], th["accent"], 0.45)
-    c_bot = th["deep"]
-    d_in = _mix_rgb(th["deep"], th["accent"], 0.32)
-    d_mid = _mix_rgb(th["deep"], (0, 0, 0), 0.18)
-    d_out = _mix_rgb(th["deep"], (0, 0, 0), 0.55)
+    is_light = bool(th.get("is_light", False))
+    if is_light:
+        c_top = (252, 253, 255)
+        c_mid = (234, 240, 247)
+        c_bot = (212, 220, 232)
+        d_in = (52, 62, 76)
+        d_mid = (30, 37, 48)
+        d_out = (16, 20, 27)
+    else:
+        c_top = _mix_rgb(th["surface"], th["accent_hi"], 0.35)
+        c_mid = _mix_rgb(th["deep"], th["accent"], 0.45)
+        c_bot = th["deep"]
+        s_acc = th.get("slider_accent", th["accent"])
+        d_in = _mix_rgb(th["deep"], s_acc, 0.32)
+        d_mid = _mix_rgb(th["deep"], (0, 0, 0), 0.18)
+        d_out = _mix_rgb(th["deep"], (0, 0, 0), 0.55)
 
     icon = QIcon()
     for size in (16, 24, 32, 48, 64, 128, 256):
@@ -1755,9 +3165,19 @@ class LiquidGlassRoot(QWidget):
         self.corner_radius = 10.0
         self.has_os_blur = False
         self.is_opaque_cinema = False
+        self.d3d11_underlay = False
+        self._video_cutout_rect: Optional[QRect] = None
+        self._video_cutout_radius: float = 0.0
         self.glass_mode = DEFAULT_GLASS_MODE
         self.glass_opacity = DEFAULT_GLASS_OPACITY
         self.color_theme = DEFAULT_COLOR_THEME
+        self._bg_cache: Optional[QPixmap] = None
+        self._bg_cache_key: Optional[Tuple] = None
+        self._fast_resize_until = 0.0
+        self._crisp_resize_timer = QTimer(self)
+        self._crisp_resize_timer.setSingleShot(True)
+        self._crisp_resize_timer.setInterval(150)
+        self._crisp_resize_timer.timeout.connect(self._on_crisp_resize_timeout)
         self.setMouseTracking(True)
 
     def set_glass_state(
@@ -1775,21 +3195,34 @@ class LiquidGlassRoot(QWidget):
         self.glass_mode = _normalize_glass_mode(glass_mode)
         self.glass_opacity = max(10, min(100, int(glass_opacity)))
         self.color_theme = _normalize_color_theme(color_theme)
+        self._bg_cache = None
+        self._bg_cache_key = None
         self.update()
 
-    def paintEvent(self, event):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-
-        rect = QRectF(self.rect())
-
-        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
-        if self.is_opaque_cinema:
-            painter.fillRect(rect, QColor("#020503"))
-            painter.end()
+    def _on_crisp_resize_timeout(self):
+        if is_primary_mouse_button_down():
+            self._fast_resize_until = time.monotonic() + 0.16
+            self._crisp_resize_timer.start()
             return
+        self._fast_resize_until = 0.0
+        self.update()
 
-        painter.fillRect(rect, QColor(0, 0, 0, 0))
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if not self.is_opaque_cinema and self._bg_cache is not None:
+            self._fast_resize_until = time.monotonic() + 0.16
+            self._crisp_resize_timer.start()
+
+    def _render_glass_pixmap(self, w: int, h: int, dpr: float) -> QPixmap:
+        pw = max(1, int(round(w * dpr)))
+        ph = max(1, int(round(h * dpr)))
+        pm = QPixmap(pw, ph)
+        pm.setDevicePixelRatio(dpr)
+        pm.fill(Qt.GlobalColor.transparent)
+
+        painter = QPainter(pm)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        rect = QRectF(0.0, 0.0, float(w), float(h))
         painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
 
         r = self.corner_radius
@@ -1808,10 +3241,17 @@ class LiquidGlassRoot(QWidget):
         a_top, a_mid, a_bot = _glass_root_alphas(m, self.glass_opacity)
 
         th = _get_theme(self.color_theme)
-        c_top = _mix_rgb(th["surface"], th["accent"], 0.16 if m in ("liquid", "deep") else 0.10)
-        c_mid = _mix_rgb(th["deep"], th["surface"], 0.52)
-        c_bot = th["deep"]
-        c_caustic = _mix_rgb(th["accent"], th["accent_hi"], 0.36 if m == "liquid" else 0.28)
+        is_light = bool(th.get("is_light", False))
+        if is_light:
+            c_top = th["surface"]
+            c_mid = _mix_rgb(th["surface"], th["deep"], 0.45)
+            c_bot = th["deep"]
+            c_caustic = (204, 216, 230)
+        else:
+            c_top = _mix_rgb(th["surface"], th["accent"], 0.16 if m in ("liquid", "deep") else 0.10)
+            c_mid = _mix_rgb(th["deep"], th["surface"], 0.52)
+            c_bot = th["deep"]
+            c_caustic = _mix_rgb(th["accent"], th["accent_hi"], 0.36 if m == "liquid" else 0.28)
 
         base_grad = QLinearGradient(0.0, 0.0, rect.width() * 0.22, rect.height())
         base_grad.setColorAt(0.0, _rgba(c_top, min(255, a_top)))
@@ -1832,7 +3272,7 @@ class LiquidGlassRoot(QWidget):
             noise_pm = _get_frost_noise_pixmap()
             painter.save()
             painter.setOpacity(0.55 + 0.35 * op)
-            painter.drawTiledPixmap(self.rect(), noise_pm)
+            painter.drawTiledPixmap(QRect(0, 0, w, h), noise_pm)
             painter.restore()
 
         # Glossy curved-glass top meniscus highlight
@@ -1904,14 +3344,86 @@ class LiquidGlassRoot(QWidget):
             rim_tl, rim_br = 132, 76
 
         rim_grad = QLinearGradient(inner.topLeft(), inner.bottomRight())
-        rim_grad.setColorAt(0.0, QColor(255, 255, 255, rim_tl))
-        rim_grad.setColorAt(0.24, QColor(255, 255, 255, 56 if m == "liquid" else 38))
-        rim_grad.setColorAt(0.76, QColor(255, 255, 255, 34 if m == "liquid" else 24))
-        rim_grad.setColorAt(1.0, QColor(255, 255, 255, rim_br))
+        if is_light:
+            rim_grad.setColorAt(0.0, QColor(255, 255, 255, 235))
+            rim_grad.setColorAt(0.25, QColor(24, 34, 48, 42))
+            rim_grad.setColorAt(0.75, QColor(24, 34, 48, 34))
+            rim_grad.setColorAt(1.0, QColor(24, 34, 48, 62))
+        else:
+            rim_grad.setColorAt(0.0, QColor(255, 255, 255, rim_tl))
+            rim_grad.setColorAt(0.24, QColor(255, 255, 255, 56 if m == "liquid" else 38))
+            rim_grad.setColorAt(0.76, QColor(255, 255, 255, 34 if m == "liquid" else 24))
+            rim_grad.setColorAt(1.0, QColor(255, 255, 255, rim_br))
         painter.setPen(QPen(QBrush(rim_grad), 1.3))
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawPath(path)
 
+        painter.end()
+        return pm
+
+    def set_video_cutout(self, rect: Optional[QRect], radius: float = 0.0, d3d11_underlay: bool = False) -> None:
+        r_norm = QRect(rect) if (rect is not None and rect.isValid() and rect.width() > 0 and rect.height() > 0) else None
+        rad_norm = max(0.0, float(radius))
+        du = bool(d3d11_underlay)
+        if (
+            self._video_cutout_rect != r_norm
+            or abs(self._video_cutout_radius - rad_norm) > 0.1
+            or self.d3d11_underlay != du
+        ):
+            self._video_cutout_rect = r_norm
+            self._video_cutout_radius = rad_norm
+            self.d3d11_underlay = du
+            self.update()
+
+    def _punch_video_cutout(self, painter: QPainter) -> None:
+        if not self.d3d11_underlay or self._video_cutout_rect is None:
+            return
+        cr = QRectF(self._video_cutout_rect)
+        if cr.width() <= 1.0 or cr.height() <= 1.0:
+            return
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+        # Alpha=1 (0.39% opacity) is visually invisible yet still hit-testable by Win32 UpdateLayeredWindow
+        # so clicks, hover, wheel, drag, hold-2x, and right-click stay 100% native inside Qt!
+        if self._video_cutout_radius > 0.5:
+            path = QPainterPath()
+            r = min(self._video_cutout_radius, cr.width() / 2.0, cr.height() / 2.0)
+            path.addRoundedRect(cr, r, r)
+            painter.setClipPath(path)
+        painter.fillRect(cr, QColor(0, 0, 0, 1))
+        painter.restore()
+
+    def paintEvent(self, event):
+        w = self.width()
+        h = self.height()
+        if w <= 0 or h <= 0:
+            return
+        painter = QPainter(self)
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+        if self.is_opaque_cinema:
+            painter.fillRect(event.rect(), QColor(0, 0, 0, 1) if self.d3d11_underlay else QColor("#000000"))
+            painter.end()
+            return
+
+        dpr = float(self.devicePixelRatioF() or 1.0)
+        key = (w, h, round(self.corner_radius, 1), self.glass_mode, self.glass_opacity, self.color_theme, round(dpr, 2))
+        if self._bg_cache is not None and self._bg_cache_key == key:
+            painter.drawPixmap(0, 0, self._bg_cache)
+            self._punch_video_cutout(painter)
+            painter.end()
+            return
+
+        if self._bg_cache is not None and time.monotonic() < self._fast_resize_until:
+            painter.drawPixmap(self.rect(), self._bg_cache)
+            self._punch_video_cutout(painter)
+            painter.end()
+            return
+
+        self._bg_cache = self._render_glass_pixmap(w, h, dpr)
+        self._bg_cache_key = key
+        painter.drawPixmap(0, 0, self._bg_cache)
+        self._punch_video_cutout(painter)
         painter.end()
 
 class LiquidGlassPanel(QFrame):
@@ -1966,16 +3478,27 @@ class LiquidGlassPanel(QFrame):
         k = _glass_surface_factor(self.glass_mode, self.glass_opacity)
         is_airy = self.glass_mode in ("liquid", "clear")
         th = _get_theme(self.color_theme)
+        is_light = bool(th.get("is_light", False))
         c_surf = th["surface"]
         c_deep = th["deep"]
 
         if self.variant == "video":
             painter.fillRect(rect, QColor(2, 5, 3, 255 if self.hud_mode else 245))
         elif self.hud_mode:
+            hud_surf = (18, 22, 28) if is_light else c_surf
+            hud_deep = (8, 10, 14) if is_light else c_deep
             fill_grad = QLinearGradient(0.0, rect.top(), 0.0, rect.bottom())
             fill_grad.setColorAt(0.0, QColor(255, 255, 255, 26))
-            fill_grad.setColorAt(0.28, _rgba(c_surf, 48))
-            fill_grad.setColorAt(1.0, _rgba(c_deep, 68))
+            fill_grad.setColorAt(0.28, _rgba(hud_surf, 118 if is_light else 48))
+            fill_grad.setColorAt(1.0, _rgba(hud_deep, 148 if is_light else 68))
+            painter.fillRect(rect, fill_grad)
+        elif is_light:
+            fill_grad = QLinearGradient(0.0, rect.top(), 0.0, rect.bottom())
+            base_a_top = max(62, round(192 * k))
+            base_a_bot = max(72, round(215 * k))
+            fill_grad.setColorAt(0.0, QColor(255, 255, 255, min(245, base_a_top + 28)))
+            fill_grad.setColorAt(0.42, QColor(244, 247, 252, base_a_top))
+            fill_grad.setColorAt(1.0, QColor(232, 238, 246, base_a_bot))
             painter.fillRect(rect, fill_grad)
         elif self.variant == "capsule":
             fill_grad = QLinearGradient(0.0, rect.top(), 0.0, rect.bottom())
@@ -2011,10 +3534,16 @@ class LiquidGlassPanel(QFrame):
             rim_tl = 142 if (self.hud_mode or is_airy) else 98
             rim_br = 84 if (self.hud_mode or is_airy) else 56
             rim_grad = QLinearGradient(rect.topLeft(), rect.bottomRight())
-            rim_grad.setColorAt(0.0, QColor(255, 255, 255, rim_tl))
-            rim_grad.setColorAt(0.32, QColor(255, 255, 255, 42 if is_airy else 30))
-            rim_grad.setColorAt(0.74, QColor(255, 255, 255, 26 if is_airy else 18))
-            rim_grad.setColorAt(1.0, QColor(255, 255, 255, rim_br))
+            if is_light and (not self.hud_mode) and self.variant != "video":
+                rim_grad.setColorAt(0.0, QColor(255, 255, 255, 225))
+                rim_grad.setColorAt(0.32, QColor(24, 34, 48, 34))
+                rim_grad.setColorAt(0.74, QColor(24, 34, 48, 30))
+                rim_grad.setColorAt(1.0, QColor(24, 34, 48, 48))
+            else:
+                rim_grad.setColorAt(0.0, QColor(255, 255, 255, rim_tl))
+                rim_grad.setColorAt(0.32, QColor(255, 255, 255, 42 if is_airy else 30))
+                rim_grad.setColorAt(0.74, QColor(255, 255, 255, 26 if is_airy else 18))
+                rim_grad.setColorAt(1.0, QColor(255, 255, 255, rim_br))
             painter.setPen(QPen(QBrush(rim_grad), 1.15))
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawPath(path)
@@ -2147,6 +3676,23 @@ class LiquidGlassButton(QPushButton):
             return
         super().mouseDoubleClickEvent(event)
 
+    def _reset_split_press_state(self):
+        self._single_click_timer.stop()
+        self._suppress_next_release = False
+        if self.isDown():
+            self.setDown(False)
+            self.update()
+
+    def event(self, ev):
+        if self._split_double_click and ev.type() == QEvent.Type.UngrabMouse:
+            self._reset_split_press_state()
+        return super().event(ev)
+
+    def hideEvent(self, event):
+        if self._split_double_click:
+            self._reset_split_press_state()
+        super().hideEvent(event)
+
     def wheelEvent(self, event):
         dy = event.angleDelta().y()
         if dy != 0 and (self.icon_name in ("glass", "theme") or self.objectName() == "speedDropBtn"):
@@ -2178,10 +3724,49 @@ class LiquidGlassButton(QPushButton):
         hov = self._hovered
 
         th = _get_theme(self.color_theme)
-        acc = th["accent"]
-        acc_hi = th["accent_hi"]
-        surf = th["surface"]
-        deep = th["deep"]
+        is_light = bool(th.get("is_light", False))
+        # HUD / video-overlay buttons float over dark video, so keep dark translucent glass there
+        if is_light and (self.hud_mode or self.variant == "overlay"):
+            acc = (42, 48, 58)
+            acc_hi = (92, 102, 118)
+            surf = (24, 28, 34)
+            deep = (10, 12, 16)
+            is_light = False
+        else:
+            acc = th["accent"]
+            acc_hi = th["accent_hi"]
+            surf = th["surface"]
+            deep = th["deep"]
+
+        if is_light:
+            if self.variant == "play":
+                if down:
+                    return QColor(202, 213, 228, 238), QColor(184, 198, 216, 246), 72, 102
+                if active or hov:
+                    return QColor(224, 234, 246, 244), QColor(198, 212, 230, 248), 96, 122
+                return QColor(234, 241, 250, 236), QColor(210, 221, 236, 244), 84, 108
+            if self.variant in ("deck", "add"):
+                if down:
+                    return QColor(214, 222, 232, 225), QColor(200, 210, 222, 238), 44, 62
+                if hov:
+                    return QColor(255, 255, 255, 244), QColor(234, 240, 249, 246), 62, 78
+                return QColor(252, 254, 255, 216), QColor(236, 242, 250, 228), 48, 62
+            if self.variant == "win":
+                if down:
+                    return QColor(206, 216, 229, 228), QColor(190, 202, 218, 238), 52, 74
+                if active:
+                    return QColor(216, 227, 242, 236), QColor(196, 210, 228, 244), 82, 108
+                if hov:
+                    return QColor(255, 255, 255, 238), QColor(230, 237, 246, 244), 58, 74
+                return QColor(250, 252, 255, 172), QColor(234, 240, 248, 192), 38, 52
+            # subtle (e.g. playlist toggle, speed dropdown, popup pills)
+            if down:
+                return QColor(206, 216, 229, 228), QColor(190, 202, 218, 238), 52, 74
+            if active:
+                return QColor(216, 227, 242, 236), QColor(196, 210, 228, 244), 82, 108
+            if hov:
+                return QColor(255, 255, 255, 240), QColor(232, 238, 247, 244), 56, 72
+            return QColor(248, 251, 255, 190), QColor(234, 240, 248, 205), 40, 56
 
         p_hi = _mix_rgb(acc, acc_hi, 0.28)
         p_hov = _mix_rgb(acc, acc_hi, 0.16)
@@ -2297,10 +3882,14 @@ class LiquidGlassButton(QPushButton):
             sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
             painter.fillRect(QRectF(rect.left(), rect.top(), rect.width(), sheen_h), sheen)
 
+            is_light_btn = _is_light_theme(self.color_theme) and (not self.hud_mode) and (self.variant != "overlay")
             bot_h = max(4.0, rect.height() * 0.20)
             bot_sh = QLinearGradient(0.0, rect.bottom() - bot_h, 0.0, rect.bottom())
             bot_sh.setColorAt(0.0, QColor(0, 0, 0, 0))
-            bot_sh.setColorAt(1.0, QColor(0, 0, 0, 24 if self.hud_mode else 44))
+            if is_light_btn:
+                bot_sh.setColorAt(1.0, QColor(22, 34, 52, 16))
+            else:
+                bot_sh.setColorAt(1.0, QColor(0, 0, 0, 24 if self.hud_mode else 44))
             painter.fillRect(QRectF(rect.left(), rect.bottom() - bot_h, rect.width(), bot_h), bot_sh)
 
             if self._hovered and self._hover_pos.x() >= 0.0:
@@ -2314,16 +3903,31 @@ class LiquidGlassButton(QPushButton):
             painter.restore()
 
             rim_grad = QLinearGradient(rect.topLeft(), rect.bottomRight())
-            rim_grad.setColorAt(0.0, QColor(255, 255, 255, rim_tl_a))
-            rim_grad.setColorAt(0.38, QColor(255, 255, 255, int(rim_tl_a * 0.26)))
-            rim_grad.setColorAt(0.75, QColor(255, 255, 255, int(rim_br_a * 0.34)))
-            rim_grad.setColorAt(1.0, QColor(255, 255, 255, rim_br_a))
+            if is_light_btn:
+                is_emph = (self.variant == "play") or bool(self.property("active"))
+                rim_grad.setColorAt(0.0, QColor(255, 255, 255, 232))
+                rim_grad.setColorAt(0.35, QColor(24, 38, 58, 54 if is_emph else 28))
+                rim_grad.setColorAt(0.75, QColor(24, 38, 58, 48 if is_emph else 24))
+                rim_grad.setColorAt(1.0, QColor(24, 38, 58, min(115 if is_emph else 72, rim_br_a)))
+            else:
+                rim_grad.setColorAt(0.0, QColor(255, 255, 255, rim_tl_a))
+                rim_grad.setColorAt(0.38, QColor(255, 255, 255, int(rim_tl_a * 0.26)))
+                rim_grad.setColorAt(0.75, QColor(255, 255, 255, int(rim_br_a * 0.34)))
+                rim_grad.setColorAt(1.0, QColor(255, 255, 255, rim_br_a))
 
             painter.setPen(QPen(QBrush(rim_grad), 1.05))
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawPath(path)
 
-        if self.isDown():
+        is_light_fg = _is_light_theme(self.color_theme) and (not self.hud_mode) and (self.variant != "overlay")
+        if is_light_fg:
+            if self.isDown():
+                color = QColor("#4A5666")
+            elif self._hovered or bool(self.property("active")) or self.variant == "play":
+                color = QColor("#0F1722")
+            else:
+                color = QColor("#2B3543")
+        elif self.isDown():
             color = self.color_pressed
         elif self._hovered:
             color = self.color_hover
@@ -2439,7 +4043,10 @@ class LiquidGlassButton(QPushButton):
             dot_grad.setColorAt(0.0, swatch_col.lighter(135))
             dot_grad.setColorAt(0.65, swatch_col)
             dot_grad.setColorAt(1.0, swatch_col.darker(125))
-            painter.setPen(Qt.PenStyle.NoPen)
+            if _is_light_theme(self.color_theme):
+                painter.setPen(QPen(QColor(28, 36, 48, 125), 0.9))
+            else:
+                painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QBrush(dot_grad))
             painter.drawEllipse(QPointF(cx, cy), dot_r, dot_r)
 
@@ -2500,7 +4107,7 @@ class LiquidGlassButton(QPushButton):
             inner = QRectF(outer.right() - iw - 0.20 * r, outer.bottom() - ih - 0.20 * r, iw, ih)
             painter.drawRoundedRect(inner, 0.14 * r, 0.14 * r)
             if bool(self.property("auto_pip")):
-                dot_col = QColor(_get_theme(self.color_theme)["swatch"])
+                dot_col = QColor("#2563EB" if _is_light_theme(self.color_theme) else _get_theme(self.color_theme)["swatch"])
                 painter.setBrush(QBrush(dot_col))
                 painter.drawEllipse(QPointF(outer.left() + 0.36 * r, outer.top() + 0.36 * r), 0.21 * r, 0.21 * r)
 
@@ -2738,14 +4345,28 @@ class LiquidGlassSlider(QSlider):
             return
         super().mouseMoveEvent(event)
 
-    def mouseReleaseEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton and self._dragging:
+    def _finish_drag(self):
+        if self._dragging:
             self._dragging = False
             self.sliderReleased.emit()
             self.update()
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self._dragging:
+            self._finish_drag()
             event.accept()
             return
         super().mouseReleaseEvent(event)
+
+    def event(self, ev):
+        if ev.type() == QEvent.Type.UngrabMouse and self._dragging:
+            self._finish_drag()
+        return super().event(ev)
+
+    def hideEvent(self, event):
+        if self._dragging:
+            self._finish_drag()
+        super().hideEvent(event)
 
     def wheelEvent(self, event):
         if self.wheel_step != 0:
@@ -2757,7 +4378,7 @@ class LiquidGlassSlider(QSlider):
                 self.sliderMoved.emit(new_val)
                 event.accept()
                 return
-        super().wheelEvent(event)
+        event.ignore()
 
     def paintEvent(self, event):
         painter = QPainter(self)
@@ -2773,20 +4394,33 @@ class LiquidGlassSlider(QSlider):
         knob_x = left + ratio * (right - left)
 
         th = _get_theme(self.color_theme)
+        is_light = bool(th.get("is_light", False)) and (not self.hud_mode)
         groove_rect = QRectF(left - gr, cy - gr, (right - left) + gh, gh)
-        groove_bg = _rgba(th["deep"], 92 if self.hud_mode else 116)
-        groove_rim = QColor(255, 255, 255, 68 if self.hud_mode else 62)
+        if is_light:
+            groove_bg = QColor(24, 34, 48, 34)
+            groove_rim = QColor(24, 34, 48, 54)
+        elif bool(th.get("is_light", False)) and self.hud_mode:
+            groove_bg = QColor(12, 16, 22, 128)
+            groove_rim = QColor(255, 255, 255, 76)
+        else:
+            groove_bg = _rgba(th["deep"], 92 if self.hud_mode else 116)
+            groove_rim = QColor(255, 255, 255, 68 if self.hud_mode else 62)
         painter.setBrush(QBrush(groove_bg))
         painter.setPen(QPen(groove_rim, 1.0))
         painter.drawRoundedRect(groove_rect, gr, gr)
 
+        s_acc = th.get("slider_accent", th["accent"])
+        s_acc_hi = th.get("slider_accent_hi", th["accent_hi"])
+        if bool(th.get("is_light", False)) and self.hud_mode:
+            s_acc = (210, 218, 228)
+            s_acc_hi = (255, 255, 255)
         fill_w = max(0.0, knob_x - groove_rect.left())
         if fill_w > 1.0:
             fill_rect = QRectF(groove_rect.left() + 0.5, groove_rect.top() + 0.5, fill_w, gh - 1.0)
             fill_grad = QLinearGradient(fill_rect.left(), 0.0, fill_rect.right(), 0.0)
-            alpha_f = 198 if self.hud_mode else 240
-            fill_grad.setColorAt(0.0, _rgba(th["accent"], alpha_f))
-            fill_grad.setColorAt(1.0, _rgba(th["accent_hi"], alpha_f))
+            alpha_f = 210 if self.hud_mode else 245
+            fill_grad.setColorAt(0.0, _rgba(s_acc, alpha_f))
+            fill_grad.setColorAt(1.0, _rgba(s_acc_hi, alpha_f))
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QBrush(fill_grad))
             painter.drawRoundedRect(fill_rect, max(1.0, gr - 0.5), max(1.0, gr - 0.5))
@@ -2795,26 +4429,201 @@ class LiquidGlassSlider(QSlider):
         hr = d / 2.0
 
         shadow_grad = QRadialGradient(QPointF(knob_x, cy + 1.2), hr + 2.2)
-        shadow_grad.setColorAt(0.55, QColor(0, 0, 0, 95))
+        shadow_grad.setColorAt(0.55, QColor(0, 0, 0, 62 if is_light else 95))
         shadow_grad.setColorAt(1.0, QColor(0, 0, 0, 0))
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QBrush(shadow_grad))
         painter.drawEllipse(QPointF(knob_x, cy + 1.2), hr + 2.2, hr + 2.2)
 
         knob_grad = QRadialGradient(QPointF(knob_x - hr * 0.28, cy - hr * 0.28), d * 0.78)
-        if self._hovered or self._dragging:
+        if is_light:
+            knob_grad.setColorAt(0.0, QColor("#FFFFFF"))
+            knob_grad.setColorAt(0.65, QColor("#F4F7FB"))
+            knob_grad.setColorAt(1.0, QColor("#D5DEE8"))
+            knob_pen = QPen(QColor(28, 38, 52, 130 if (self._hovered or self._dragging) else 95), 1.1)
+        elif self._hovered or self._dragging:
             knob_grad.setColorAt(0.0, QColor("#FFFFFF"))
             knob_grad.setColorAt(0.58, QColor("#E2EAE5"))
             knob_grad.setColorAt(1.0, QColor("#98ABA0"))
+            knob_pen = QPen(QColor(255, 255, 255, 225), 1.0)
         else:
             knob_grad.setColorAt(0.0, QColor("#FFFFFF"))
             knob_grad.setColorAt(0.55, QColor("#CDD7D1"))
             knob_grad.setColorAt(1.0, QColor("#7E9186"))
+            knob_pen = QPen(QColor(255, 255, 255, 225), 1.0)
 
         painter.setBrush(QBrush(knob_grad))
-        painter.setPen(QPen(QColor(255, 255, 255, 225), 1.0))
+        painter.setPen(knob_pen)
         painter.drawEllipse(QPointF(knob_x, cy), hr, hr)
 
+        painter.end()
+
+
+class _VideoResizeProxy(QWidget):
+    """Lightweight rounded video frame proxy shown only while dragging window edges (60fps smooth, zero OpenGL stutter)."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._pixmap = QPixmap()
+        self._corner_radius = 12.0
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.hide()
+
+    def set_snapshot(self, pm: QPixmap, corner_radius: float) -> None:
+        self._pixmap = pm
+        self._corner_radius = max(0.0, float(corner_radius))
+        self.update()
+
+    def set_corner_radius(self, corner_radius: float) -> None:
+        self._corner_radius = max(0.0, float(corner_radius))
+
+    def paintEvent(self, event):
+        w = self.width()
+        h = self.height()
+        if w <= 0 or h <= 0:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+        rect = QRectF(1.0, 1.0, max(1.0, w - 2.0), max(1.0, h - 2.0))
+        r = min(self._corner_radius, rect.width() / 2.0, rect.height() / 2.0)
+        path = QPainterPath()
+        if r > 0.5:
+            path.addRoundedRect(rect, r, r)
+        else:
+            path.addRect(rect)
+
+        painter.setClipPath(path)
+        painter.fillRect(rect, QColor("#020503"))
+        if not self._pixmap.isNull() and self._pixmap.width() > 0 and self._pixmap.height() > 0:
+            pw = float(self._pixmap.width())
+            ph = float(self._pixmap.height())
+            scale = min(rect.width() / pw, rect.height() / ph)
+            dw = pw * scale
+            dh = ph * scale
+            dx = rect.left() + (rect.width() - dw) * 0.5
+            dy = rect.top() + (rect.height() - dh) * 0.5
+            painter.drawPixmap(QRectF(dx, dy, dw, dh), self._pixmap, QRectF(0.0, 0.0, pw, ph))
+        painter.end()
+
+
+class _VideoRimOverlay(QWidget):
+    """Cached, hollow-masked Fresnel glass border over windowed video (zero per-frame path rasterization)."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.corner_radius = 12.0
+        self.glass_mode = DEFAULT_GLASS_MODE
+        self.color_theme = DEFAULT_COLOR_THEME
+        self._cache_pm: Optional[QPixmap] = None
+        self._cache_key: Optional[Tuple] = None
+        self._mask_key: Optional[Tuple[int, int, int]] = None
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+
+    def _update_hollow_mask(self) -> None:
+        w = self.width()
+        h = self.height()
+        if w <= 8 or h <= 8 or self.corner_radius <= 0.5:
+            if self._mask_key is not None:
+                self._mask_key = None
+                self.clearMask()
+            return
+        cs = min(w // 2, h // 2, int(math.ceil(self.corner_radius)) + 3)
+        key = (w, h, cs)
+        if key == self._mask_key:
+            return
+        self._mask_key = key
+        # Leave >95% of the video interior completely uncovered so Qt never blends the center per frame
+        edge = 4
+        reg = QRegion(0, 0, w, edge)
+        reg = reg.united(QRect(0, h - edge, w, edge))
+        reg = reg.united(QRect(0, 0, edge, h))
+        reg = reg.united(QRect(w - edge, 0, edge, h))
+        reg = reg.united(QRect(0, 0, cs, cs))
+        reg = reg.united(QRect(w - cs, 0, cs, cs))
+        reg = reg.united(QRect(0, h - cs, cs, cs))
+        reg = reg.united(QRect(w - cs, h - cs, cs, cs))
+        self.setMask(reg)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._cache_pm = None
+        self._cache_key = None
+        self._update_hollow_mask()
+
+    def set_style(self, corner_radius: float, glass_mode: str, color_theme: Optional[str] = None) -> None:
+        r = max(0.0, float(corner_radius))
+        m = _normalize_glass_mode(glass_mode)
+        ct = self.color_theme if color_theme is None else _normalize_color_theme(color_theme)
+        if abs(self.corner_radius - r) > 0.1 or self.glass_mode != m or self.color_theme != ct:
+            self.corner_radius = r
+            self.glass_mode = m
+            self.color_theme = ct
+            self._cache_pm = None
+            self._cache_key = None
+            self._update_hollow_mask()
+            self.update()
+
+    def _render_cache(self, w: int, h: int, dpr: float) -> QPixmap:
+        pw = max(1, int(round(w * dpr)))
+        ph = max(1, int(round(h * dpr)))
+        pm = QPixmap(pw, ph)
+        pm.setDevicePixelRatio(dpr)
+        pm.fill(Qt.GlobalColor.transparent)
+
+        painter = QPainter(pm)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        rect = QRectF(0.75, 0.75, max(1.0, w - 1.5), max(1.0, h - 1.5))
+        r = min(self.corner_radius, rect.width() / 2.0, rect.height() / 2.0)
+
+        inner_rect = rect.adjusted(1.1, 1.1, -1.1, -1.1)
+        inner_r = max(0.5, r - 1.1)
+        inner_path = QPainterPath()
+        inner_path.addRoundedRect(inner_rect, inner_r, inner_r)
+        painter.setPen(QPen(QColor(2, 5, 3, 235), 1.8))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawPath(inner_path)
+
+        path = QPainterPath()
+        path.addRoundedRect(rect, r, r)
+        is_airy = self.glass_mode in ("liquid", "clear")
+        rim_tl = 142 if is_airy else 98
+        rim_br = 84 if is_airy else 56
+        rim_grad = QLinearGradient(rect.topLeft(), rect.bottomRight())
+        if _is_light_theme(self.color_theme):
+            rim_grad.setColorAt(0.0, QColor(24, 34, 48, 72))
+            rim_grad.setColorAt(0.50, QColor(24, 34, 48, 42))
+            rim_grad.setColorAt(1.0, QColor(24, 34, 48, 86))
+        else:
+            rim_grad.setColorAt(0.0, QColor(255, 255, 255, rim_tl))
+            rim_grad.setColorAt(0.32, QColor(255, 255, 255, 42 if is_airy else 30))
+            rim_grad.setColorAt(0.74, QColor(255, 255, 255, 26 if is_airy else 18))
+            rim_grad.setColorAt(1.0, QColor(255, 255, 255, rim_br))
+        painter.setPen(QPen(QBrush(rim_grad), 1.25))
+        painter.drawPath(path)
+        painter.end()
+        return pm
+
+    def paintEvent(self, event):
+        if self.corner_radius <= 0.5:
+            return
+        w = self.width()
+        h = self.height()
+        if w <= 4 or h <= 4:
+            return
+        dpr = float(self.devicePixelRatioF() or 1.0)
+        key = (w, h, round(self.corner_radius, 1), self.glass_mode, self.color_theme, round(dpr, 2))
+        if self._cache_pm is None or self._cache_key != key:
+            self._cache_pm = self._render_cache(w, h, dpr)
+            self._cache_key = key
+        painter = QPainter(self)
+        er = event.rect()
+        src_r = QRectF(er.x() * dpr, er.y() * dpr, er.width() * dpr, er.height() * dpr)
+        painter.drawPixmap(QRectF(er), self._cache_pm, src_r)
         painter.end()
 
 
@@ -2827,8 +4636,10 @@ class DeckVideoContainer(LiquidGlassPanel):
     wheelVolume = pyqtSignal(int)
     holdSpeedStarted = pyqtSignal()
     holdSpeedEnded = pyqtSignal()
+    contextMenuRequested = pyqtSignal(QPoint)
+    geometryChanged = pyqtSignal()
 
-    def __init__(self, parent=None):
+    def __init__(self, use_mpv: Optional[bool] = None, use_d3d11_wid: bool = False, parent=None):
         super().__init__(variant="video", parent=parent)
         self.is_fullscreen_mode = False
         self.is_pip_mode = False
@@ -2837,6 +4648,11 @@ class DeckVideoContainer(LiquidGlassPanel):
         self._press_pos: Optional[QPointF] = None
         self._dragged = False
         self._hold_active = False
+        self._suppress_ctx_until = 0.0
+        self._context_menu_open = False
+        self._suppress_lmb_until = 0.0
+        self._interactive_resize = False
+        self._last_mask_key: Optional[Tuple[int, int, int]] = None
 
         self.setMinimumHeight(180)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
@@ -2846,21 +4662,59 @@ class DeckVideoContainer(LiquidGlassPanel):
         self._layout.setContentsMargins(2, 2, 2, 2)
         self._layout.setSpacing(0)
 
-        self.scene = QGraphicsScene(self)
+        want_mpv = MPV_AVAILABLE if use_mpv is None else bool(use_mpv)
+        self._use_d3d11_wid = bool(want_mpv and use_d3d11_wid and sys.platform == "win32")
+        self._use_mpv = bool(want_mpv and (self._use_d3d11_wid or MpvOpenGLWidget is not None))
+        self.scene: Optional[QGraphicsScene] = None
         self.video_item: Optional[QGraphicsVideoItem] = None
+        self.view: Optional[QGraphicsView] = None
+        self.mpv_widget: Optional[MpvOpenGLWidget] = None
+        self._d3d11_surface: Optional[QWidget] = None
 
-        self.view = QGraphicsView(self.scene, self)
-        self.view.setFrameShape(QFrame.Shape.NoFrame)
-        self.view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.view.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.view.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.view.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-        self.view.setViewportUpdateMode(QGraphicsView.ViewportUpdateMode.FullViewportUpdate)
-        self.view.setStyleSheet("QGraphicsView { background: #020503; border: none; }")
-        self.view.setMouseTracking(True)
-        self.view.viewport().setMouseTracking(True)
-        self.view.viewport().installEventFilter(self)
-        self._layout.addWidget(self.view)
+        if self._use_d3d11_wid:
+            self._d3d11_surface = QWidget(self)
+            self._d3d11_surface.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+            self._d3d11_surface.setMouseTracking(True)
+            self._d3d11_surface.installEventFilter(self)
+            self._layout.addWidget(self._d3d11_surface)
+            self._event_target = self._d3d11_surface
+        elif self._use_mpv:
+            self.mpv_widget = MpvOpenGLWidget(self)
+            self.mpv_widget.setStyleSheet("background-color: #020503; border: none;")
+            self.mpv_widget.installEventFilter(self)
+            self._layout.addWidget(self.mpv_widget)
+            self._event_target = self.mpv_widget
+        else:
+            self.scene = QGraphicsScene(self)
+            self.view = QGraphicsView(self.scene, self)
+            self.view.setFrameShape(QFrame.Shape.NoFrame)
+            self.view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            self.view.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            self.view.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            if (
+                QOpenGLWidget is not None
+                and (not _FORCE_SW_DECODE)
+                and os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen"
+            ):
+                try:
+                    gl_vp = QOpenGLWidget()
+                    self.view.setViewport(gl_vp)
+                    self.view.setViewportUpdateMode(QGraphicsView.ViewportUpdateMode.FullViewportUpdate)
+                except Exception:
+                    self.view.setViewportUpdateMode(QGraphicsView.ViewportUpdateMode.SmartViewportUpdate)
+            else:
+                self.view.setViewportUpdateMode(QGraphicsView.ViewportUpdateMode.SmartViewportUpdate)
+            self.view.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            self.view.setOptimizationFlag(QGraphicsView.OptimizationFlag.DontSavePainterState, True)
+            self.view.setOptimizationFlag(QGraphicsView.OptimizationFlag.DontAdjustForAntialiasing, True)
+            self.view.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
+            self.view.viewport().setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
+            self.view.setStyleSheet("QGraphicsView { background: #020503; border: none; }")
+            self.view.setMouseTracking(True)
+            self.view.viewport().setMouseTracking(True)
+            self.view.viewport().installEventFilter(self)
+            self._layout.addWidget(self.view)
+            self._event_target = self.view.viewport()
 
         self._click_timer = QTimer(self)
         self._click_timer.setSingleShot(True)
@@ -2871,6 +4725,11 @@ class DeckVideoContainer(LiquidGlassPanel):
         self._hold_timer.setSingleShot(True)
         self._hold_timer.setInterval(240)
         self._hold_timer.timeout.connect(self._on_hold_timeout)
+
+        # Smooth resize snapshot proxy & anti-aliased rounded border overlay (prevents black corner triangles)
+        self._resize_proxy = _VideoResizeProxy(self)
+        self._rim_overlay = _VideoRimOverlay(self)
+        self._rim_overlay.raise_()
 
         # Плавающие кнопки поверх видео в обычном оконном режиме (правый нижний угол)
         self.btn_pip = LiquidGlassButton(
@@ -2899,7 +4758,15 @@ class DeckVideoContainer(LiquidGlassPanel):
         self.btn_fs.clicked.connect(self.doubleClicked.emit)
         self.btn_fs.hide()
 
-    def ensure_video_item(self) -> QGraphicsVideoItem:
+    def paintEvent(self, event):
+        if self._use_d3d11_wid:
+            # Video sits directly behind the alpha=1 LiquidGlassRoot cutout; _VideoRimOverlay draws the glass rim
+            return
+        super().paintEvent(event)
+
+    def ensure_video_item(self):
+        if self._use_mpv:
+            return self.mpv_widget
         if self.video_item is None:
             self.video_item = QGraphicsVideoItem()
             self.video_item.setAspectRatioMode(Qt.AspectRatioMode.KeepAspectRatio)
@@ -2923,8 +4790,12 @@ class DeckVideoContainer(LiquidGlassPanel):
             btn.setFixedSize(btn_s, btn_s)
             btn.set_corner_radius(max(6.0, 9.0 * s))
             btn.set_icon_radius(max(5.5, 7.8 * s))
+        self._rim_overlay.set_style(self.corner_radius, self.glass_mode, self.color_theme)
+        self._rim_overlay.setVisible(self.corner_radius > 0.5 and not self.is_fullscreen_mode and not self.is_pip_mode)
+        self._resize_proxy.set_corner_radius(self.corner_radius)
         self._position_overlay()
         self._sync_video_size()
+        self._update_video_corner_mask(force=True)
 
     def set_fullscreen_mode(self, enabled: bool):
         self.is_fullscreen_mode = enabled
@@ -2943,6 +4814,12 @@ class DeckVideoContainer(LiquidGlassPanel):
             self.btn_pip.hide()
             self.btn_fs.hide()
         self.apply_scale(self._scale)
+
+    def set_context_menu_open(self, is_open: bool, suppress_sec: float = 0.18):
+        self._context_menu_open = bool(is_open)
+        self.cancel_pointer_interaction()
+        if not is_open and suppress_sec > 0.0:
+            self._suppress_lmb_until = time.monotonic() + float(suppress_sec)
 
     def cancel_pointer_interaction(self):
         self._hold_timer.stop()
@@ -2964,6 +4841,10 @@ class DeckVideoContainer(LiquidGlassPanel):
             self.holdSpeedStarted.emit()
 
     def _sync_video_size(self):
+        if self._use_mpv:
+            return
+        if self.view is None or self.scene is None:
+            return
         vp = self.view.viewport().size()
         w = max(1, vp.width())
         h = max(1, vp.height())
@@ -2972,7 +4853,98 @@ class DeckVideoContainer(LiquidGlassPanel):
             self.video_item.setPos(0.0, 0.0)
             self.video_item.setSize(QSizeF(float(w), float(h)))
 
+    def set_glass_style(self, mode: str, opacity: int, color_theme: Optional[str] = None):
+        super().set_glass_style(mode, opacity, color_theme)
+        self._rim_overlay.set_style(self.corner_radius, self.glass_mode, self.color_theme)
+
+    def _masked_video_widget(self) -> Optional[QWidget]:
+        if self._use_d3d11_wid:
+            return None
+        if self._use_mpv:
+            return self.mpv_widget
+        return self.view
+
+    def _update_video_corner_mask(self, force: bool = False):
+        if self._interactive_resize:
+            return
+        wgt = self._masked_video_widget()
+        if wgt is None:
+            return
+        if self.is_fullscreen_mode or self.is_pip_mode or self.corner_radius <= 0.5:
+            if self._last_mask_key is not None or force:
+                self._last_mask_key = None
+                wgt.clearMask()
+            return
+        w = wgt.width()
+        h = wgt.height()
+        if w <= 2 or h <= 2:
+            return
+        # Clip slightly inside the outer glass rim so sharp rectangular video corners never peek out
+        inner_r = max(2.0, self.corner_radius - 1.5)
+        key = (w, h, int(round(inner_r * 4.0)))
+        if not force and key == self._last_mask_key:
+            return
+        self._last_mask_key = key
+        wgt.setMask(_build_rounded_rect_region(w, h, inner_r))
+
+    def begin_interactive_resize(self):
+        if self._interactive_resize or self.is_fullscreen_mode or self.is_pip_mode or not self.isVisible():
+            return
+        if not self._use_mpv or self.mpv_widget is None or not self.mpv_widget.isVisible():
+            return
+        if self.mpv_widget.width() <= 4 or self.mpv_widget.height() <= 4:
+            return
+        pm = QPixmap()
+        try:
+            img = self.mpv_widget.grabFramebuffer()
+            if not img.isNull():
+                pm = QPixmap.fromImage(img)
+        except Exception:
+            pm = QPixmap()
+        self._interactive_resize = True
+        self.btn_pip.hide()
+        self.btn_fs.hide()
+        # Freeze mpv_widget geometry & OpenGL rendering while keeping its GL context 100% alive
+        self.mpv_widget.set_resize_paused(True)
+        self.mpv_widget.setUpdatesEnabled(False)
+        self._layout.setEnabled(False)
+        self.mpv_widget.setMask(QRegion(0, 0, 1, 1))
+        self._last_mask_key = None
+
+        self._resize_proxy.setGeometry(self.rect())
+        self._resize_proxy.set_snapshot(pm, self.corner_radius)
+        self._resize_proxy.show()
+        self._resize_proxy.raise_()
+        if self._rim_overlay.isVisible():
+            self._rim_overlay.raise_()
+
+    def _finish_hide_resize_proxy(self):
+        if not self._interactive_resize:
+            self._resize_proxy.hide()
+            self._resize_proxy.set_snapshot(QPixmap(), self.corner_radius)
+
+    def end_interactive_resize(self, immediate: bool = False):
+        if not self._interactive_resize:
+            return
+        self._interactive_resize = False
+        self._layout.setEnabled(True)
+        self._layout.activate()
+        if self.mpv_widget is not None:
+            self.mpv_widget.setUpdatesEnabled(True)
+            self._update_video_corner_mask(force=True)
+            self.mpv_widget.set_resize_paused(False)
+            self.mpv_widget.update()
+        if immediate:
+            self._finish_hide_resize_proxy()
+        else:
+            QTimer.singleShot(35, self._finish_hide_resize_proxy)
+
     def _position_overlay(self):
+        self._rim_overlay.setGeometry(self.rect())
+        if self._interactive_resize:
+            self._resize_proxy.setGeometry(self.rect())
+        if self._rim_overlay.isVisible():
+            self._rim_overlay.raise_()
         margin = max(10, round(14 * self._scale))
         gap = max(6, round(8 * self._scale))
         fs_x = max(margin, self.width() - self.btn_fs.width() - margin)
@@ -2982,11 +4954,22 @@ class DeckVideoContainer(LiquidGlassPanel):
             fs_y = max(margin, self.height() - self.btn_fs.height() - margin)
         self.btn_fs.move(fs_x, fs_y)
         self.btn_pip.move(max(margin, fs_x - self.btn_pip.width() - gap), fs_y)
+        if self.btn_pip.isVisible():
+            self.btn_pip.raise_()
+        if self.btn_fs.isVisible():
+            self.btn_fs.raise_()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        self._sync_video_size()
         self._position_overlay()
+        if not self._interactive_resize:
+            self._sync_video_size()
+            self._update_video_corner_mask(force=False)
+        self.geometryChanged.emit()
+
+    def moveEvent(self, event):
+        super().moveEvent(event)
+        self.geometryChanged.emit()
 
     def enterEvent(self, event):
         if not self.is_fullscreen_mode and not self.is_pip_mode:
@@ -3003,17 +4986,31 @@ class DeckVideoContainer(LiquidGlassPanel):
         super().leaveEvent(event)
 
     def eventFilter(self, watched, event):
-        if watched is self.view.viewport():
+        if watched is self._event_target:
             etype = event.type()
             if etype == QEvent.Type.Resize:
-                self._sync_video_size()
+                if not self._interactive_resize:
+                    if not self._use_mpv:
+                        self._sync_video_size()
+                    self._update_video_corner_mask(force=False)
+            elif etype == QEvent.Type.ContextMenu:
+                if time.monotonic() >= self._suppress_ctx_until:
+                    self.contextMenuRequested.emit(event.globalPos())
+                return True
             elif etype == QEvent.Type.MouseButtonPress:
                 if event.button() == Qt.MouseButton.LeftButton:
+                    if self._context_menu_open or time.monotonic() < self._suppress_lmb_until:
+                        self.cancel_pointer_interaction()
+                        return True
                     self._click_timer.stop()
                     self._press_pos = event.position()
                     self._dragged = False
                     self._hold_active = False
                     self._hold_timer.start()
+                    return True
+                if event.button() == Qt.MouseButton.RightButton:
+                    self._hold_timer.stop()
+                    self._click_timer.stop()
                     return True
             elif etype == QEvent.Type.MouseMove:
                 if (
@@ -3035,6 +5032,9 @@ class DeckVideoContainer(LiquidGlassPanel):
                         return True
             elif etype == QEvent.Type.MouseButtonRelease:
                 if event.button() == Qt.MouseButton.LeftButton:
+                    if self._context_menu_open or time.monotonic() < self._suppress_lmb_until:
+                        self.cancel_pointer_interaction()
+                        return True
                     self._hold_timer.stop()
                     if self._hold_active:
                         self._hold_active = False
@@ -3048,8 +5048,15 @@ class DeckVideoContainer(LiquidGlassPanel):
                     if was_click:
                         self._click_timer.start()
                     return True
+                if event.button() == Qt.MouseButton.RightButton:
+                    self._suppress_ctx_until = time.monotonic() + 0.2
+                    self.contextMenuRequested.emit(event.globalPosition().toPoint())
+                    return True
             elif etype == QEvent.Type.MouseButtonDblClick:
                 if event.button() == Qt.MouseButton.LeftButton:
+                    if self._context_menu_open or time.monotonic() < self._suppress_lmb_until:
+                        self.cancel_pointer_interaction()
+                        return True
                     self._hold_timer.stop()
                     self._click_timer.stop()
                     if self._hold_active:
@@ -3059,6 +5066,8 @@ class DeckVideoContainer(LiquidGlassPanel):
                     self._dragged = True
                     self.doubleClicked.emit()
                     return True
+            elif etype == QEvent.Type.UngrabMouse:
+                self.cancel_pointer_interaction()
             elif etype == QEvent.Type.Wheel:
                 delta = event.angleDelta().y()
                 if delta != 0:
@@ -3130,18 +5139,23 @@ class GlassOsdBadge(QLabel):
         path.addRoundedRect(rect, r, r)
 
         th = _get_theme(self.color_theme)
+        is_light = bool(th.get("is_light", False))
         fill = QLinearGradient(0.0, rect.top(), 0.0, rect.bottom())
-        fill.setColorAt(0.0, _rgba(th["surface"], 184))
-        fill.setColorAt(1.0, _rgba(th["deep"], 204))
+        fill.setColorAt(0.0, _rgba(th["surface"], 235 if is_light else 184))
+        fill.setColorAt(1.0, _rgba(th["deep"], 242 if is_light else 204))
         painter.fillPath(path, fill)
 
         rim = QLinearGradient(rect.topLeft(), rect.bottomRight())
-        rim.setColorAt(0.0, QColor(255, 255, 255, 118))
-        rim.setColorAt(1.0, QColor(255, 255, 255, 52))
+        if is_light:
+            rim.setColorAt(0.0, QColor(24, 34, 48, 64))
+            rim.setColorAt(1.0, QColor(24, 34, 48, 42))
+        else:
+            rim.setColorAt(0.0, QColor(255, 255, 255, 118))
+            rim.setColorAt(1.0, QColor(255, 255, 255, 52))
         painter.setPen(QPen(QBrush(rim), 1.05))
         painter.drawPath(path)
 
-        painter.setPen(QColor("#F0F5F2"))
+        painter.setPen(QColor("#141921" if is_light else "#F0F5F2"))
         painter.setFont(self.font())
         painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, self.text())
         painter.end()
@@ -3307,8 +5321,9 @@ class TitleBarWidget(QWidget):
 
     def apply_scale(self, s: float):
         wm_h = max(11, round(14.5 * s))
-        self._wm_height = wm_h
-        self._rebuild_wordmark_pixmaps()
+        if self._wm_height != wm_h or self._wm_hover_pm.isNull():
+            self._wm_height = wm_h
+            self._rebuild_wordmark_pixmaps()
 
         pad_x = max(2, round(3 * s))
         pad_y = max(1, round(2 * s))
@@ -3393,6 +5408,8 @@ class PlaylistWidget(QListWidget):
         self.setDragEnabled(True)
         self.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
         self.setDefaultDropAction(Qt.DropAction.MoveAction)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setTextElideMode(Qt.TextElideMode.ElideRight)
 
     def dragEnterEvent(self, event):
         if event.mimeData().hasUrls():
@@ -3436,9 +5453,11 @@ class ApexMediaPlayer(QMainWindow):
         # Универсальный FFmpeg-кодек и кэш перекодирования
         self.ffmpeg_exe = find_ffmpeg_exe()
         self._cache_dir = os.path.join(tempfile.gettempdir(), f"01gate_codec_cache_{os.getpid()}")
+        self._sweep_stale_codec_caches(exclude_dir=self._cache_dir)
         self._transcode_cache: Dict[str, str] = {}
         self._transcode_attempted: set[str] = set()
         self._transcode_worker: Optional[CodecTranscodeWorker] = None
+        self._dying_transcode_workers: List[CodecTranscodeWorker] = []
         self._active_source_path: Optional[str] = None
         self._active_is_video = False
         self._play_req_id = 0
@@ -3452,6 +5471,7 @@ class ApexMediaPlayer(QMainWindow):
         self._resume_verify_attempts = 0
         self._last_known_pos = 0
         self._last_known_dur = 0
+        self._last_time_str = ""
         self._cleaned_up = False
 
         # Плавная огибающая звука (убирает похрустывания/щелчки при перемотке, паузе и смене трека)
@@ -3487,7 +5507,9 @@ class ApexMediaPlayer(QMainWindow):
         self.pip_corner = self.resume_store.get_pip_corner()
         self._is_auto_pip = False
         self._auto_pip_cooldown_until = 0.0
+        self._in_native_dialog = False
         self._was_maximized_before_fs = False
+        self._geo_before_fs: Optional[QRect] = None
         self._return_to_pip_after_fs = False
         self._was_maximized_before_pip = False
         self._normal_geo_before_pip: Optional[QRect] = None
@@ -3495,6 +5517,7 @@ class ApexMediaPlayer(QMainWindow):
         self._pip_geometry: Optional[QRect] = QRect(*saved_pip) if saved_pip else None
         self._pip_user_positioned = saved_pip is not None
         self._applying_pip_geo = False
+        self._pip_geo_guard_until = 0.0
         self._normal_geo_before_video: Optional[QSize] = None
         self._audio_height_with_playlist: Optional[int] = None
         self._current_scale = -1.0
@@ -3506,7 +5529,47 @@ class ApexMediaPlayer(QMainWindow):
             | Qt.WindowType.WindowMinMaxButtonsHint
             | Qt.WindowType.WindowSystemMenuHint
         )
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self._using_mpv = False
+        self._using_d3d11_wid = False
+        self._d3d11_window: Optional[MpvD3D11Window] = None
+        self._syncing_d3d11 = False
+
+        if MPV_D3D11_WID_AVAILABLE:
+            try:
+                self._d3d11_window = MpvD3D11Window()
+                self.player = MpvMediaBackend(self, wid=self._d3d11_window.hwnd)
+                self.audio_output = self.player.audio_output_proxy()
+                self.audio_output.setVolume(1.0)
+                self._using_mpv = True
+                self._using_d3d11_wid = True
+                log_event("INFO", "Video engine: libmpv Direct3D 11 zero-copy (vo=gpu, gpu-api=d3d11, hwdec=d3d11va)")
+            except Exception as exc:
+                log_event("WARN", f"libmpv D3D11 init failed ({exc}); trying OpenGL FBO backend")
+                if self._d3d11_window is not None:
+                    self._d3d11_window.cleanup()
+                    self._d3d11_window = None
+
+        if not self._using_mpv and MPV_AVAILABLE and QOpenGLWidget is not None:
+            try:
+                self.player = MpvMediaBackend(self)
+                self.audio_output = self.player.audio_output_proxy()
+                self.audio_output.setVolume(1.0)
+                self._using_mpv = True
+                log_event("INFO", "Video engine: libmpv OpenGL FBO (GPU hardware decoding enabled)")
+            except Exception as exc:
+                log_event("WARN", f"libmpv init failed ({exc}); falling back to QtMultimedia")
+                self.player = QMediaPlayer(self)
+                self.audio_output = QAudioOutput(self)
+                self.audio_output.setVolume(1.0)
+                self.player.setAudioOutput(self.audio_output)
+        elif not self._using_mpv:
+            self.player = QMediaPlayer(self)
+            self.audio_output = QAudioOutput(self)
+            self.audio_output.setVolume(1.0)
+            self.player.setAudioOutput(self.audio_output)
+
+        if self._using_d3d11_wid or ("--opaque" not in sys.argv):
+            self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         if app_icon is not None:
             self.setWindowIcon(app_icon)
 
@@ -3514,12 +5577,6 @@ class ApexMediaPlayer(QMainWindow):
         self.resize(int(self.BASE_WIDTH), int(self.BASE_HEIGHT))
         self.setAcceptDrops(True)
         self.setMouseTracking(True)
-
-        # Движок QtMultimedia (аудио + видео)
-        self.player = QMediaPlayer()
-        self.audio_output = QAudioOutput()
-        self.audio_output.setVolume(1.0)
-        self.player.setAudioOutput(self.audio_output)
 
         self.player.positionChanged.connect(self.on_position_changed)
         self.player.durationChanged.connect(self.on_duration_changed)
@@ -3575,6 +5632,18 @@ class ApexMediaPlayer(QMainWindow):
         self._auto_pip_timer.setInterval(120)
         self._auto_pip_timer.timeout.connect(self._on_auto_pip_deactivate_timeout)
 
+        # Pure-Qt debounce + interactive resize watchdog (zero nativeEvent hooks, 60fps smooth resizing)
+        self._interactive_resizing = False
+        self._last_resize_ts = 0.0
+        self._resize_scale_timer = QTimer(self)
+        self._resize_scale_timer.setSingleShot(True)
+        self._resize_scale_timer.setInterval(150)
+        self._resize_scale_timer.timeout.connect(self._on_resize_scale_timeout)
+
+        self._resize_end_poll_timer = QTimer(self)
+        self._resize_end_poll_timer.setInterval(55)
+        self._resize_end_poll_timer.timeout.connect(self._poll_interactive_resize_end)
+
         app_inst = QApplication.instance()
         if app_inst is not None:
             app_inst.applicationStateChanged.connect(self._on_app_state_changed)
@@ -3589,6 +5658,26 @@ class ApexMediaPlayer(QMainWindow):
         self._sync_playlist_visibility(adjust_window=False)
         self._apply_scale(1.0)
         self._setup_shortcuts()
+
+    @staticmethod
+    def _sweep_stale_codec_caches(max_age_s: int = 7 * 86400, exclude_dir: Optional[str] = None) -> None:
+        root = tempfile.gettempdir()
+        now = time.time()
+        excl_norm = os.path.normcase(os.path.abspath(exclude_dir)) if exclude_dir else ""
+        try:
+            for name in os.listdir(root):
+                if not name.startswith("01gate_codec_cache_"):
+                    continue
+                p = os.path.join(root, name)
+                if excl_norm and os.path.normcase(os.path.abspath(p)) == excl_norm:
+                    continue
+                try:
+                    if os.path.isdir(p) and (now - os.path.getmtime(p)) > max_age_s:
+                        shutil.rmtree(p, ignore_errors=True)
+                except OSError:
+                    pass
+        except OSError:
+            pass
 
     def start_ipc_server(self):
         if QLocalServer is None:
@@ -3609,18 +5698,22 @@ class ApexMediaPlayer(QMainWindow):
             sock = self._ipc_server.nextPendingConnection()
             if sock is None:
                 continue
-            if sock.waitForReadyRead(400):
+            if sock.waitForReadyRead(50):
                 raw = bytes(sock.readAll()).decode("utf-8", errors="replace").strip()
+                msg: Dict = {}
+                paths: List[str] = []
                 try:
-                    msg = json.loads(raw)
-                    paths = msg.get("paths") or []
+                    obj = json.loads(raw)
+                    if isinstance(obj, dict):
+                        msg = obj
+                        paths = [p for p in (obj.get("paths") or []) if isinstance(p, str)]
                 except Exception:
-                    paths = []
+                    pass
                 if msg.get("cmd") == "quit":
                     QTimer.singleShot(0, self.close)
                 elif paths:
                     self.open_external_files(paths)
-                else:
+                elif msg:
                     self._bring_to_front()
             sock.disconnectFromServer()
             sock.deleteLater()
@@ -3639,20 +5732,35 @@ class ApexMediaPlayer(QMainWindow):
             self._bring_to_front()
             return
 
-        target_item: Optional[QListWidgetItem] = None
-        first_norm = os.path.normcase(valid[0])
-
+        existing_map: Dict[str, QListWidgetItem] = {}
         for idx in range(self.playlist.count()):
             it = self.playlist.item(idx)
             it_path = it.data(Qt.ItemDataRole.UserRole)
-            if it_path and os.path.normcase(os.path.abspath(it_path)) == first_norm:
-                target_item = it
-                break
+            if it_path:
+                existing_map[os.path.normcase(os.path.abspath(it_path))] = it
 
+        missing: List[str] = []
+        seen_new: set[str] = set()
+        for p in valid:
+            norm = os.path.normcase(p)
+            if os.path.isdir(p) or (norm not in existing_map and norm not in seen_new):
+                missing.append(p)
+                seen_new.add(norm)
+
+        before = self.playlist.count()
+        if missing:
+            self.add_paths(missing, auto_play=False)
+
+        first_norm = os.path.normcase(valid[0])
+        target_item: Optional[QListWidgetItem] = existing_map.get(first_norm)
         if target_item is None:
-            before = self.playlist.count()
-            self.add_paths(valid, auto_play=False)
-            if self.playlist.count() > before:
+            for idx in range(before, self.playlist.count()):
+                it = self.playlist.item(idx)
+                it_path = it.data(Qt.ItemDataRole.UserRole)
+                if it_path and os.path.normcase(os.path.abspath(it_path)) == first_norm:
+                    target_item = it
+                    break
+            if target_item is None and self.playlist.count() > before:
                 target_item = self.playlist.item(before)
 
         if target_item is not None:
@@ -3672,10 +5780,18 @@ class ApexMediaPlayer(QMainWindow):
             self.audio_output.setMuted(False)
             self.audio_output.setVolume(eff)
 
-    def _start_audio_fade(self, target_gain: float, duration_ms: int, on_done=None):
+    def _start_audio_fade(
+        self,
+        target_gain: float,
+        duration_ms: int,
+        on_done=None,
+        preserve_pending_cb: bool = False,
+    ):
         self._fade_settle_timer.stop()
         self._fade_timer.stop()
         target = max(0.0, min(1.0, float(target_gain)))
+        if preserve_pending_cb and on_done is None and self._fade_on_done is not None:
+            on_done = self._fade_on_done
         self._fade_on_done = on_done
 
         if duration_ms <= 0 or abs(self._fade_gain - target) < 0.01:
@@ -3716,7 +5832,12 @@ class ApexMediaPlayer(QMainWindow):
         self._fade_settle_timer.start(max(15, settle_ms))
 
     def _on_fade_settle_done(self):
-        if self.is_seeking or self._pending_resume_pos is not None:
+        if (
+            self._cleaned_up
+            or self.is_seeking
+            or self._pending_resume_pos is not None
+            or self.player.playbackState() != QMediaPlayer.PlaybackState.PlayingState
+        ):
             return
         fade_ms = getattr(self, "_fade_settle_fade_ms", 60)
         self._start_audio_fade(1.0, fade_ms)
@@ -3794,6 +5915,14 @@ class ApexMediaPlayer(QMainWindow):
         self._key_seek_timer.stop()
         self._resume_verify_timer.stop()
         self._auto_pip_timer.stop()
+        self._fs_idle_timer.stop()
+        self._pip_idle_timer.stop()
+        self._resize_scale_timer.stop()
+        self._resize_end_poll_timer.stop()
+        self.is_seeking = False
+        self.is_adjusting_volume = False
+        if hasattr(self, "video_view"):
+            self.video_view.end_interactive_resize(immediate=True)
 
         # ВАЖНО: сохраняем позицию ДО player.stop(), иначе Qt сбросит position() в 0!
         self._save_current_position(force=True)
@@ -3804,6 +5933,16 @@ class ApexMediaPlayer(QMainWindow):
         self._fade_gain = 0.0
         self._sync_audio_output()
         self.player.stop()
+        if hasattr(self.player, "shutdown"):
+            self.player.shutdown()
+        else:
+            try:
+                self.player.setSource(QUrl())
+            except Exception:
+                pass
+        if self._d3d11_window is not None:
+            self._d3d11_window.cleanup()
+            self._d3d11_window = None
 
         if self._ipc_server is not None:
             try:
@@ -3811,24 +5950,138 @@ class ApexMediaPlayer(QMainWindow):
             except Exception:
                 pass
             self._ipc_server = None
-        if self._transcode_worker is not None and self._transcode_worker.isRunning():
-            self._transcode_worker.cancel()
-            self._transcode_worker.wait(1000)
+        self._cancel_transcode()
+        for _dw in list(self._dying_transcode_workers):
+            if _dw.isRunning():
+                _dw.force_kill()
+                _dw.wait(500)
+        self._dying_transcode_workers.clear()
         try:
             if os.path.isdir(self._cache_dir):
                 shutil.rmtree(self._cache_dir, ignore_errors=True)
         except Exception:
             pass
 
+    def _on_video_geometry_changed(self):
+        if self._using_d3d11_wid:
+            self._update_root_video_cutout()
+            self._sync_d3d11_video_window()
+
+    def _update_root_video_cutout(self):
+        if not hasattr(self, "window_frame") or not hasattr(self, "video_view"):
+            return
+        if not self._using_d3d11_wid or not self.video_mode:
+            self.window_frame.set_video_cutout(None, 0.0, False)
+            return
+        if self.is_video_fullscreen or self.is_pip_mode:
+            self.window_frame.set_video_cutout(None, 0.0, True)
+            return
+        if not self.video_view.isVisible() or self.video_view.width() <= 4 or self.video_view.height() <= 4:
+            self.window_frame.set_video_cutout(None, 0.0, True)
+            return
+        tl = self.video_view.mapTo(self.window_frame, QPoint(2, 2))
+        cut = QRect(tl.x(), tl.y(), max(0, self.video_view.width() - 4), max(0, self.video_view.height() - 4))
+        rad = max(2.0, self.video_view.corner_radius - 1.5)
+        self.window_frame.set_video_cutout(cut, rad, True)
+
+    def _sync_d3d11_video_window(self, force_zorder: bool = False, force_hide: bool = False):
+        if not self._using_d3d11_wid or self._d3d11_window is None or self._cleaned_up:
+            return
+        if self._syncing_d3d11:
+            return
+        self._syncing_d3d11 = True
+        try:
+            should_show = (
+                (not force_hide)
+                and self.video_mode
+                and self.isVisible()
+                and (not self.isMinimized())
+                and hasattr(self, "video_view")
+                and self.video_view.isVisible()
+            )
+            if not should_show:
+                self._d3d11_window.hide_surface()
+                return
+
+            main_hwnd = int(self.winId())
+            rc_main = wintypes.RECT()
+            if not _user32.GetWindowRect(main_hwnd, ctypes.byref(rc_main)):
+                return
+            main_w = max(1, rc_main.right - rc_main.left)
+            main_h = max(1, rc_main.bottom - rc_main.top)
+            dpr = float(self.devicePixelRatioF() or 1.0)
+
+            if self.is_video_fullscreen:
+                vx, vy, vw, vh = rc_main.left, rc_main.top, main_w, main_h
+                r_px = 0
+                use_dwm_round = False
+                topmost = False
+            elif self.is_pip_mode:
+                vx, vy, vw, vh = rc_main.left, rc_main.top, main_w, main_h
+                is_win11 = sys.getwindowsversion().build >= 22000
+                use_dwm_round = is_win11
+                r_px = 0 if is_win11 else max(6, int(round(8.0 * dpr)))
+                topmost = True
+            else:
+                vw_log = self.video_view.width() - 2
+                vh_log = self.video_view.height() - 2
+                if vw_log <= 2 or vh_log <= 2:
+                    self._d3d11_window.hide_surface()
+                    return
+                tl = self.video_view.mapTo(self, QPoint(1, 1))
+                vx = rc_main.left + int(round(tl.x() * dpr))
+                vy = rc_main.top + int(round(tl.y() * dpr))
+                vw = max(1, int(round(vw_log * dpr)))
+                vh = max(1, int(round(vh_log * dpr)))
+                r_px = max(2, int(round(max(2.0, self.video_view.corner_radius - 1.2) * dpr)))
+                use_dwm_round = False
+                topmost = False
+
+            self._d3d11_window.sync_behind(
+                main_hwnd=main_hwnd,
+                vx=vx,
+                vy=vy,
+                vw=vw,
+                vh=vh,
+                corner_radius_px=r_px,
+                use_dwm_round=use_dwm_round,
+                topmost=topmost,
+                visible=True,
+                force_zorder=force_zorder,
+            )
+        finally:
+            self._syncing_d3d11 = False
+
+    def nativeEvent(self, eventType, message):
+        if (
+            sys.platform == "win32"
+            and getattr(self, "_using_d3d11_wid", False)
+            and eventType == b"windows_generic_MSG"
+        ):
+            try:
+                msg = wintypes.MSG.from_address(int(message))
+                if msg.message == 0x0047:  # WM_WINDOWPOSCHANGED (move, resize, Z-order)
+                    self._sync_d3d11_video_window()
+            except Exception:
+                pass
+        return False, 0
+
     def closeEvent(self, event):
         self.cleanup()
         super().closeEvent(event)
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        if getattr(self, "_using_d3d11_wid", False):
+            self._sync_d3d11_video_window(force_hide=True)
 
     def showEvent(self, event):
         super().showEvent(event)
         if not self._dwm_applied:
             self._dwm_applied = True
             QTimer.singleShot(0, self._enable_acrylic_glass)
+        if getattr(self, "_using_d3d11_wid", False):
+            QTimer.singleShot(0, lambda: self._sync_d3d11_video_window(force_zorder=True))
 
     def _get_themed_icon(self, theme_id: str) -> QIcon:
         t = _normalize_color_theme(theme_id)
@@ -3841,7 +6094,7 @@ class ApexMediaPlayer(QMainWindow):
         op = self.glass_opacity
         theme = self.color_theme
 
-        for panel in (self.display_panel, self.speed_capsule, self.volume_capsule, self.pip_bottom_bar):
+        for panel in (self.video_view, self.display_panel, self.speed_capsule, self.volume_capsule, self.pip_bottom_bar):
             panel.set_glass_style(mode, op, theme)
         for btn in (
             self.title_bar.btn_theme,
@@ -3855,7 +6108,9 @@ class ApexMediaPlayer(QMainWindow):
             self.btn_play,
             self.btn_seek_fwd,
             self.btn_next,
+            self.btn_speed_icon,
             self.btn_speed_readout,
+            self.btn_vol_icon,
             self.btn_vol_minus,
             self.btn_vol_plus,
             self.btn_add,
@@ -3871,6 +6126,7 @@ class ApexMediaPlayer(QMainWindow):
             self.pip_btn_prev,
             self.pip_btn_play,
             self.pip_btn_next,
+            self.pip_btn_vol_icon,
         ):
             btn.set_glass_style(mode, op, theme)
         for sl in (self.seek_slider, self.speed_slider, self.volume_slider, self.pip_seek_slider, self.pip_volume_slider):
@@ -3926,6 +6182,7 @@ class ApexMediaPlayer(QMainWindow):
     def open_theme_picker(self):
         self._auto_pip_timer.stop()
         dlg = ThemePickerPopup(self, self.color_theme, self.glass_mode, self.glass_opacity)
+        dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         anchor = self.title_bar.btn_theme.mapToGlobal(QPoint(0, self.title_bar.btn_theme.height() + 6))
         screen = self.screen() or QApplication.primaryScreen()
         avail = screen.availableGeometry() if screen is not None else QRect(0, 0, 1920, 1080)
@@ -3936,6 +6193,9 @@ class ApexMediaPlayer(QMainWindow):
 
     def open_about_dialog(self):
         self._auto_pip_timer.stop()
+        if self.is_video_fullscreen:
+            self._fs_idle_timer.stop()
+            self.unsetCursor()
         dlg = About01GateDialog(
             app_icon=self._get_themed_icon(self.color_theme),
             color_theme=self.color_theme,
@@ -3943,9 +6203,16 @@ class ApexMediaPlayer(QMainWindow):
             glass_opacity=self.glass_opacity,
             parent=self,
         )
+        dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         geo = self.frameGeometry()
-        dlg.move(geo.center() - dlg.rect().center())
+        screen = self.screen() or QApplication.primaryScreen()
+        avail = screen.availableGeometry() if screen is not None else QRect(0, 0, 1920, 1080)
+        x = max(avail.left() + 8, min(avail.right() - dlg.width() - 8, geo.center().x() - dlg.width() // 2))
+        y = max(avail.top() + 8, min(avail.bottom() - dlg.height() - 8, geo.center().y() - dlg.height() // 2))
+        dlg.move(x, y)
         dlg.exec()
+        if self.is_video_fullscreen and self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            self._fs_idle_timer.start()
 
     def set_glass_mode(self, mode: str, show_osd: bool = True):
         m = _normalize_glass_mode(mode)
@@ -3969,6 +6236,7 @@ class ApexMediaPlayer(QMainWindow):
     def open_glass_picker(self):
         self._auto_pip_timer.stop()
         dlg = GlassControlPopup(self, self.color_theme, self.glass_mode, self.glass_opacity)
+        dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         anchor = self.title_bar.btn_glass.mapToGlobal(QPoint(0, self.title_bar.btn_glass.height() + 6))
         screen = self.screen() or QApplication.primaryScreen()
         avail = screen.availableGeometry() if screen is not None else QRect(0, 0, 1920, 1080)
@@ -4001,20 +6269,25 @@ class ApexMediaPlayer(QMainWindow):
         )
         log_event(
             "INFO",
-            f"Window ready: theme={self.color_theme}, glass={self.glass_mode}({self.glass_opacity}%), "
+            f"Window ready: engine={'libmpv(d3d11)' if self._using_d3d11_wid else ('libmpv(opengl)' if self._using_mpv else f'QtMultimedia ({_MPV_INIT_REASON})')}, "
+            f"theme={self.color_theme}, glass={self.glass_mode}({self.glass_opacity}%), "
             f"blur={self._has_os_blur}, corners={self._has_dwm_corners}, ffmpeg={self.ffmpeg_exe or 'built-in'}",
         )
         self._refresh_root_glass()
 
     def _refresh_root_glass(self):
         s = self._current_scale if self._current_scale > 0 else 1.0
-        if self.is_video_fullscreen or self.is_pip_mode:
+        is_cinema = self.is_video_fullscreen or self.is_pip_mode
+        if is_cinema:
             self.window_frame.set_glass_state(0.0, self._has_os_blur, True, self.glass_mode, self.glass_opacity, self.color_theme)
         elif self.isMaximized():
             self.window_frame.set_glass_state(0.0, self._has_os_blur, False, self.glass_mode, self.glass_opacity, self.color_theme)
         else:
             radius = 8.0 if self._has_dwm_corners else max(10.0, 14.0 * s)
             self.window_frame.set_glass_state(radius, self._has_os_blur, False, self.glass_mode, self.glass_opacity, self.color_theme)
+        if hasattr(self.player, "set_background_color"):
+            self.player.set_background_color("#000000" if is_cinema else "#020503")
+        self._update_root_video_cutout()
 
     def _set_dock_hud_mode(self, enabled: bool):
         for panel in (self.display_panel, self.speed_capsule, self.volume_capsule):
@@ -4025,7 +6298,9 @@ class ApexMediaPlayer(QMainWindow):
             self.btn_play,
             self.btn_seek_fwd,
             self.btn_next,
+            self.btn_speed_icon,
             self.btn_speed_readout,
+            self.btn_vol_icon,
             self.btn_vol_minus,
             self.btn_vol_plus,
         ):
@@ -4135,11 +6410,17 @@ class ApexMediaPlayer(QMainWindow):
     def _reveal_pip_controls(self):
         if not self.is_pip_mode:
             return
-        self._position_pip_overlays()
-        if not self.pip_top_bar.isVisible():
+        need_top = not self.pip_top_bar.isVisible()
+        need_bot = not self.pip_bottom_bar.isVisible()
+        if need_top or need_bot:
+            self._position_pip_overlays()
+        if need_top:
             self.pip_top_bar.show()
             self.pip_top_bar.raise_()
-        if not self.pip_bottom_bar.isVisible():
+        if need_bot:
+            if not self.is_seeking and self._pending_key_seek_pos is None:
+                self.pip_seek_slider.setValue(self._last_known_pos)
+                self._set_current_time_text(format_time(self._last_known_pos), update_pip=True)
             self.pip_bottom_bar.show()
             self.pip_bottom_bar.raise_()
         self._pip_idle_timer.start()
@@ -4147,7 +6428,12 @@ class ApexMediaPlayer(QMainWindow):
     def _hide_pip_controls(self, force: bool = False):
         if not self.is_pip_mode:
             return
-        if self.is_seeking or self.is_adjusting_volume:
+        if (
+            self.is_seeking
+            or self.is_adjusting_volume
+            or QApplication.activePopupWidget() is not None
+            or QApplication.activeModalWidget() is not None
+        ):
             self._pip_idle_timer.start()
             return
         if not force:
@@ -4179,11 +6465,16 @@ class ApexMediaPlayer(QMainWindow):
             self.osd.show_message("ON TOP" if self.is_audio_pinned else "UNPINNED", 1200)
             return
 
+        preserve_geo = False
         if self.is_video_fullscreen:
             self._return_to_pip_after_fs = False
+            self._was_maximized_before_pip = self._was_maximized_before_fs
+            if self._geo_before_fs is not None and self._geo_before_fs.isValid():
+                self._normal_geo_before_pip = QRect(self._geo_before_fs)
             self._exit_fullscreen_core(restore_window=False)
+            preserve_geo = True
 
-        self.enter_pip()
+        self.enter_pip(preserve_normal_geo=preserve_geo)
 
     def toggle_auto_pip(self):
         self.auto_pip_enabled = not self.auto_pip_enabled
@@ -4196,6 +6487,7 @@ class ApexMediaPlayer(QMainWindow):
         # Кнопка «Свернуть» (—) всегда честно сворачивает плеер в панель задач, не путаясь с мини-режимом
         self._auto_pip_timer.stop()
         self._auto_pip_cooldown_until = time.monotonic() + 0.8
+        self.video_view.cancel_pointer_interaction()
         self.end_hold_speed()
         self.showMinimized()
 
@@ -4206,6 +6498,7 @@ class ApexMediaPlayer(QMainWindow):
             self._on_focus_gained()
 
     def _on_focus_lost(self):
+        self.video_view.cancel_pointer_interaction()
         self.end_hold_speed()
         if (
             self.auto_pip_enabled
@@ -4215,6 +6508,7 @@ class ApexMediaPlayer(QMainWindow):
             and not self.isMinimized()
             and not self.isMaximized()
             and not self.is_video_fullscreen
+            and not self._in_native_dialog
             and time.monotonic() >= self._auto_pip_cooldown_until
         ):
             if not self._auto_pip_timer.isActive():
@@ -4233,18 +6527,20 @@ class ApexMediaPlayer(QMainWindow):
             or self.isMinimized()
             or self.isMaximized()
             or self.is_video_fullscreen
+            or self._in_native_dialog
             or self.player.playbackState() != QMediaPlayer.PlaybackState.PlayingState
         ):
             return
         if time.monotonic() < self._auto_pip_cooldown_until:
             return
-        # Skip if a modal dialog is open or this window still has focus
-        if QApplication.activeModalWidget() is not None:
+        # Skip if a modal dialog or popup menu/popover is open or this window still has focus
+        if QApplication.activeModalWidget() is not None or QApplication.activePopupWidget() is not None:
             return
         if sys.platform == "win32":
             try:
                 fg_hwnd = int(_user32.GetForegroundWindow())
-                if fg_hwnd == int(self.winId()):
+                d3d_hwnd = self._d3d11_window.hwnd if self._d3d11_window is not None else 0
+                if fg_hwnd in (int(self.winId()), d3d_hwnd):
                     return
             except Exception:
                 if self.isActiveWindow() or QApplication.activeWindow() is not None:
@@ -4290,10 +6586,12 @@ class ApexMediaPlayer(QMainWindow):
         cur = self.geometry()
         target = self._safe_corner_rect(self.pip_corner, cur.width(), cur.height())
         self._applying_pip_geo = True
+        self._pip_geo_guard_until = time.monotonic() + 0.30
         try:
             self.setGeometry(target)
         finally:
             self._applying_pip_geo = False
+            self._pip_geo_guard_until = time.monotonic() + 0.30
         self._pip_geometry = QRect(target)
         self._pip_user_positioned = True
         self.resume_store.set_pip_rect((target.x(), target.y(), target.width(), target.height()))
@@ -4305,7 +6603,11 @@ class ApexMediaPlayer(QMainWindow):
         avail = screen.availableGeometry() if screen is not None else QRect(0, 0, 1920, 1080)
 
         aspect = 16.0 / 9.0
-        if self.video_view.video_item is not None:
+        if self._using_mpv and hasattr(self.player, "native_video_size"):
+            ns = self.player.native_video_size()
+            if ns.width() > 0 and ns.height() > 0:
+                aspect = max(0.5, min(2.6, ns.width() / ns.height()))
+        elif self.video_view.video_item is not None:
             ns = self.video_view.video_item.nativeSize()
             if ns.width() > 0 and ns.height() > 0:
                 aspect = max(0.5, min(2.6, ns.width() / ns.height()))
@@ -4328,19 +6630,24 @@ class ApexMediaPlayer(QMainWindow):
 
         return self._safe_corner_rect(self.pip_corner, pip_w, pip_h)
 
-    def enter_pip(self, auto: bool = False):
+    def enter_pip(self, auto: bool = False, preserve_normal_geo: bool = False):
         if self.is_pip_mode or not self.video_mode:
             return
 
+        self._end_interactive_resize(immediate=True, rescale=False)
         self._auto_pip_timer.stop()
         was_minimized = self.isMinimized()
-        self._was_maximized_before_pip = self.isMaximized()
-        if not self._was_maximized_before_pip and not was_minimized:
-            self._normal_geo_before_pip = self.geometry()
-        elif auto:
-            restore_window_no_activate(self)
-        else:
-            self.showNormal()
+        was_maximized = self.isMaximized()
+        was_fullscreen = self.isFullScreen()
+        if not preserve_normal_geo:
+            self._was_maximized_before_pip = was_maximized
+            if not was_maximized and not was_minimized and not was_fullscreen:
+                self._normal_geo_before_pip = self.geometry()
+        if was_maximized or was_minimized or was_fullscreen:
+            if auto and not was_fullscreen:
+                restore_window_no_activate(self)
+            else:
+                self.showNormal()
 
         self.is_pip_mode = True
         self._is_auto_pip = auto
@@ -4360,10 +6667,12 @@ class ApexMediaPlayer(QMainWindow):
 
         target = self._compute_default_pip_rect(auto_compact=auto)
         self._applying_pip_geo = True
+        self._pip_geo_guard_until = time.monotonic() + 0.30
         try:
             self.setGeometry(target)
         finally:
             self._applying_pip_geo = False
+            self._pip_geo_guard_until = time.monotonic() + 0.30
 
         # Disable Acrylic and DWM colored border for a clean borderless rounded PiP window
         set_windows_acrylic_blur(
@@ -4377,11 +6686,20 @@ class ApexMediaPlayer(QMainWindow):
         )
         set_window_topmost(self, True)
 
+        self.pip_seek_slider.setValue(self._last_known_pos)
+        self.pip_time_label.setText(format_time(self._last_known_pos))
         self._refresh_root_glass()
         self._position_pip_overlays()
+        self._sync_d3d11_video_window(force_zorder=True)
         QTimer.singleShot(0, self.video_view._sync_video_size)
         QTimer.singleShot(0, self._position_pip_overlays)
-        QTimer.singleShot(35, lambda: self.is_pip_mode and set_window_topmost(self, True))
+        QTimer.singleShot(0, lambda: self._sync_d3d11_video_window(force_zorder=True))
+        QTimer.singleShot(
+            35,
+            lambda: (not self._cleaned_up)
+            and self.is_pip_mode
+            and (set_window_topmost(self, True) or self._sync_d3d11_video_window(force_zorder=True)),
+        )
 
         if auto:
             # В авто-превью не всплываем кнопками, чтобы сразу было чистое мини-видео (кнопки появятся по наведению)
@@ -4409,6 +6727,9 @@ class ApexMediaPlayer(QMainWindow):
         set_window_topmost(self, False)
         self.setMinimumSize(320, 215)
 
+        if not self.is_seeking and self._pending_key_seek_pos is None:
+            self.seek_slider.setValue(self._last_known_pos)
+            self._set_current_time_text(format_time(self._last_known_pos), update_pip=False)
         self.title_bar.show()
         self.dock_container.show()
         self.list_actions_container.show()
@@ -4426,16 +6747,16 @@ class ApexMediaPlayer(QMainWindow):
         self._recompute_scale(force=True)
         self._refresh_root_glass()
         self._bring_to_front()
+        self._sync_d3d11_video_window(force_zorder=True)
         QTimer.singleShot(0, self.video_view._sync_video_size)
+        QTimer.singleShot(0, lambda: self._sync_d3d11_video_window(force_zorder=True))
 
     def _expand_from_auto_pip_if_external_activate(self):
-        if not (self.is_pip_mode and self._is_auto_pip):
+        if self._cleaned_up or not (self.is_pip_mode and self._is_auto_pip):
             return
-        # If the mouse button is physically pressed inside the mini window (click to pause/play,
-        # hold 2x, drag, or overlay button), keep mini mode active.
-        if self.frameGeometry().contains(QCursor.pos()) and bool(
-            QApplication.mouseButtons() & (Qt.MouseButton.LeftButton | Qt.MouseButton.RightButton)
-        ):
+        # Keep mini mode active when the cursor is inside the PiP window (quick tap/click to
+        # pause/play, hold 2x, drag, or overlay button); expand only on external activate (Alt+Tab / taskbar).
+        if self.frameGeometry().contains(QCursor.pos()):
             return
         self.exit_pip()
 
@@ -4444,16 +6765,19 @@ class ApexMediaPlayer(QMainWindow):
         etype = event.type()
         if etype == QEvent.Type.WindowStateChange:
             self.title_bar.set_maximized_icon(self.isMaximized())
-            if self.isMaximized() or self.isFullScreen():
+            if self.isMaximized() or self.isFullScreen() or self.is_video_fullscreen:
                 self.unsetCursor()
             if self.isMinimized():
                 self._auto_pip_timer.stop()
+                self.video_view.cancel_pointer_interaction()
                 self.end_hold_speed()
             self._refresh_root_glass()
+            self._sync_d3d11_video_window(force_zorder=True)
         elif etype == QEvent.Type.ActivationChange:
             # В Qt именно ActivationChange (а не WindowActivate/WindowDeactivate) приходит в changeEvent!
             if self.isActiveWindow():
                 self._on_focus_gained()
+                self._sync_d3d11_video_window(force_zorder=True)
             else:
                 self._on_focus_lost()
 
@@ -4490,24 +6814,55 @@ class ApexMediaPlayer(QMainWindow):
         elif self.is_pip_mode:
             self.exit_pip()
 
+    def _compute_win_borderless_fullscreen_rect(self) -> QRect:
+        """Return monitor rect padded by 1px into an off-screen edge so Windows OpenGL stays in DWM composition (no black flash on QMenu/popups)."""
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is None:
+            return QRect(0, 0, 1920, 1081)
+        sg = screen.geometry()
+        others = [s.geometry() for s in QApplication.screens() if s is not screen]
+
+        def _overlaps_any(test_r: QRect) -> bool:
+            return any(test_r.intersects(o) for o in others)
+
+        # Prefer extending 1px off the bottom, then top, right, left where no neighbor monitor sits
+        candidates = (
+            (QRect(sg.x(), sg.y() + sg.height(), sg.width(), 1), sg.adjusted(0, 0, 0, 1)),
+            (QRect(sg.x(), sg.y() - 1, sg.width(), 1), sg.adjusted(0, -1, 0, 0)),
+            (QRect(sg.x() + sg.width(), sg.y(), 1, sg.height()), sg.adjusted(0, 0, 1, 0)),
+            (QRect(sg.x() - 1, sg.y(), 1, sg.height()), sg.adjusted(-1, 0, 0, 0)),
+        )
+        for strip, rect in candidates:
+            if not _overlaps_any(strip):
+                return rect
+        return sg.adjusted(0, 0, 0, 1)
+
     def enter_fullscreen(self):
         if self.is_video_fullscreen or not self.video_mode:
             return
+        self._end_interactive_resize(immediate=True, rescale=False)
 
         if self.is_pip_mode:
             self._return_to_pip_after_fs = True
             self._pip_idle_timer.stop()
-            self._pip_geometry = self.geometry()
+            if self._pip_user_positioned:
+                self._pip_geometry = self.geometry()
             self.pip_top_bar.hide()
             self.pip_bottom_bar.hide()
             self.is_pip_mode = False
             self.video_view.set_pip_mode(False)
             set_window_topmost(self, False)
             self.setMinimumSize(320, 215)
+            self._was_maximized_before_fs = self._was_maximized_before_pip
+            self._geo_before_fs = (
+                QRect(self._normal_geo_before_pip)
+                if self._normal_geo_before_pip is not None and self._normal_geo_before_pip.isValid()
+                else QRect(self.geometry())
+            )
         else:
             self._return_to_pip_after_fs = False
-
-        self._was_maximized_before_fs = self.isMaximized()
+            self._was_maximized_before_fs = self.isMaximized()
+            self._geo_before_fs = QRect(self.normalGeometry()) if self._was_maximized_before_fs else QRect(self.geometry())
         self.is_video_fullscreen = True
         self.video_view.set_fullscreen_mode(True)
 
@@ -4522,7 +6877,20 @@ class ApexMediaPlayer(QMainWindow):
         self.dock_container.setParent(self.window_frame)
         self._set_dock_hud_mode(True)
 
-        self.showFullScreen()
+        if sys.platform == "win32":
+            if self.isMaximized() or self.isFullScreen():
+                self.showNormal()
+            if self._using_d3d11_wid:
+                scr = self.screen() or QApplication.primaryScreen()
+                fs_rect = scr.geometry() if scr is not None else QRect(0, 0, 1920, 1080)
+            else:
+                fs_rect = self._compute_win_borderless_fullscreen_rect()
+            self.setGeometry(fs_rect)
+            self.show()
+            self.raise_()
+            self.activateWindow()
+        else:
+            self.showFullScreen()
         self._recompute_scale(force=True)
         self._refresh_root_glass()
         self._position_fullscreen_dock()
@@ -4530,7 +6898,9 @@ class ApexMediaPlayer(QMainWindow):
         self.dock_container.raise_()
         self.video_view.btn_fs.show()
         self.video_view.btn_fs.raise_()
+        self._sync_d3d11_video_window(force_zorder=True)
         QTimer.singleShot(0, self._position_fullscreen_dock)
+        QTimer.singleShot(0, lambda: self._sync_d3d11_video_window(force_zorder=True))
         self._fs_idle_timer.start()
 
     def _exit_fullscreen_core(self, restore_window: bool = True):
@@ -4552,6 +6922,8 @@ class ApexMediaPlayer(QMainWindow):
                 self.showMaximized()
             else:
                 self.showNormal()
+                if sys.platform == "win32" and self._geo_before_fs is not None and self._geo_before_fs.isValid():
+                    self.setGeometry(self._geo_before_fs)
 
     def exit_fullscreen(self):
         if not self.is_video_fullscreen:
@@ -4560,12 +6932,16 @@ class ApexMediaPlayer(QMainWindow):
         back_to_pip = self._return_to_pip_after_fs
         self._return_to_pip_after_fs = False
 
-        self._exit_fullscreen_core(restore_window=True)
-
         if back_to_pip and self.video_mode:
-            self.enter_pip()
+            self._exit_fullscreen_core(restore_window=False)
+            self.enter_pip(preserve_normal_geo=True)
             return
 
+        self._exit_fullscreen_core(restore_window=True)
+
+        if not self.is_seeking and self._pending_key_seek_pos is None:
+            self.seek_slider.setValue(self._last_known_pos)
+            self._set_current_time_text(format_time(self._last_known_pos), update_pip=False)
         self.title_bar.show()
         self.dock_container.show()
         self.list_actions_container.show()
@@ -4576,13 +6952,19 @@ class ApexMediaPlayer(QMainWindow):
         )
         self._recompute_scale(force=True)
         self._refresh_root_glass()
+        self._sync_d3d11_video_window(force_zorder=True)
+        QTimer.singleShot(0, lambda: self._sync_d3d11_video_window(force_zorder=True))
 
     def _hide_fullscreen_controls(self):
         if not self.is_video_fullscreen:
             return
         if self.player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
             return
-        if self.is_seeking:
+        if (
+            self.is_seeking
+            or QApplication.activePopupWidget() is not None
+            or QApplication.activeModalWidget() is not None
+        ):
             self._fs_idle_timer.start()
             return
         if self.dock_container.isVisible():
@@ -4597,9 +6979,13 @@ class ApexMediaPlayer(QMainWindow):
     def _reveal_fullscreen_controls(self):
         if not self.is_video_fullscreen:
             return
-        self.unsetCursor()
-        self._position_fullscreen_dock()
+        if self.cursor().shape() == Qt.CursorShape.BlankCursor:
+            self.unsetCursor()
         if not self.dock_container.isVisible():
+            self._position_fullscreen_dock()
+            if not self.is_seeking and self._pending_key_seek_pos is None:
+                self.seek_slider.setValue(self._last_known_pos)
+                self._set_current_time_text(format_time(self._last_known_pos), update_pip=False)
             self.dock_container.show()
             self.dock_container.raise_()
         if not self.video_view.btn_fs.isVisible():
@@ -4638,8 +7024,10 @@ class ApexMediaPlayer(QMainWindow):
         return Qt.CursorShape.ArrowCursor
 
     def eventFilter(self, watched, event):
+        etype = event.type()
+        if etype not in _APP_FILTERED_EVENTS:
+            return False
         if isinstance(watched, QWidget) and watched.window() is self:
-            etype = event.type()
             if etype == QEvent.Type.MouseMove:
                 if self.is_video_fullscreen:
                     self._reveal_fullscreen_controls()
@@ -4665,6 +7053,7 @@ class ApexMediaPlayer(QMainWindow):
                     if edges is not None:
                         wh = self.windowHandle()
                         if wh is not None:
+                            self._begin_interactive_resize()
                             wh.startSystemResize(edges)
                             return True
             elif etype == QEvent.Type.MouseButtonRelease:
@@ -4690,13 +7079,15 @@ class ApexMediaPlayer(QMainWindow):
         self.main_layout.addWidget(self.title_bar)
 
         # 1. Видеоэкран
-        self.video_view = DeckVideoContainer()
+        self.video_view = DeckVideoContainer(use_mpv=self._using_mpv, use_d3d11_wid=self._using_d3d11_wid)
+        self.video_view.geometryChanged.connect(self._on_video_geometry_changed)
         self.video_view.hide()
         self.video_view.clicked.connect(self.on_video_clicked)
         self.video_view.doubleClicked.connect(self.on_video_double_clicked)
         self.video_view.pipRequested.connect(self.toggle_pip)
         self.video_view.wheelVolume.connect(self.change_volume)
         self.video_view.holdSpeedStarted.connect(self.start_hold_speed)
+        self.video_view.contextMenuRequested.connect(self.show_video_context_menu)
         self.video_view.holdSpeedEnded.connect(self.end_hold_speed)
         self.main_layout.addWidget(self.video_view, 3)
 
@@ -4920,8 +7311,10 @@ class ApexMediaPlayer(QMainWindow):
         self.main_layout.addWidget(self.dock_container)
 
         # 3. Очередь треков и видео
-        self.playlist = PlaylistWidget(self.add_paths)
+        self.playlist = PlaylistWidget(lambda p: self.add_paths(p, warn_empty=True))
         self.playlist.itemDoubleClicked.connect(self.play_item)
+        if self.playlist.model() is not None:
+            self.playlist.model().rowsMoved.connect(self._on_playlist_rows_moved)
         self.main_layout.addWidget(self.playlist, 2)
 
         # 4. Компактная нижняя панель инструментов
@@ -5107,6 +7500,7 @@ class ApexMediaPlayer(QMainWindow):
             color_hover="#FFFFFF",
             color_pressed="#76877D",
         )
+        self.pip_btn_vol_icon.set_hud_mode(True)
         self.pip_btn_vol_icon.setToolTip("Mute / Unmute (M)")
         self.pip_btn_vol_icon.clicked.connect(self.toggle_mute)
 
@@ -5169,24 +7563,70 @@ class ApexMediaPlayer(QMainWindow):
         elif self.is_video_fullscreen:
             self._position_fullscreen_dock()
 
+    def _begin_interactive_resize(self):
+        if self.is_video_fullscreen or self.is_pip_mode:
+            return
+        self._interactive_resizing = True
+        self._last_resize_ts = time.monotonic()
+        self._resize_scale_timer.stop()
+        if self.video_mode:
+            self.video_view.begin_interactive_resize()
+        if not self._resize_end_poll_timer.isActive():
+            self._resize_end_poll_timer.start()
+
+    def _poll_interactive_resize_end(self):
+        if not self._interactive_resizing:
+            self._resize_end_poll_timer.stop()
+            return
+        if is_primary_mouse_button_down():
+            return
+        if (time.monotonic() - self._last_resize_ts) < 0.075:
+            return
+        self._end_interactive_resize(immediate=False, rescale=True)
+
+    def _end_interactive_resize(self, immediate: bool = False, rescale: bool = True):
+        was_resizing = self._interactive_resizing
+        self._interactive_resizing = False
+        self._resize_end_poll_timer.stop()
+        self.video_view.end_interactive_resize(immediate=immediate)
+        if was_resizing and rescale and not self.is_video_fullscreen and not self.is_pip_mode:
+            self._recompute_scale(force=False)
+
+    def _on_resize_scale_timeout(self):
+        if self.is_video_fullscreen or self.is_pip_mode:
+            return
+        if self._interactive_resizing or is_primary_mouse_button_down():
+            self._resize_scale_timer.start()
+            return
+        self._recompute_scale(force=False)
+
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        self._recompute_scale(force=False)
+        self._last_resize_ts = time.monotonic()
         if self.is_video_fullscreen:
+            self._recompute_scale(force=False)
             self._position_fullscreen_dock()
         elif self.is_pip_mode:
-            if not self._applying_pip_geo:
+            self._recompute_scale(force=False)
+            if (not self._applying_pip_geo) and time.monotonic() >= self._pip_geo_guard_until:
                 self._pip_geometry = self.geometry()
                 self._pip_user_positioned = True
             self._position_pip_overlays()
+        elif not self._interactive_resizing:
+            self._resize_scale_timer.start()
         if self.osd.isVisible():
             self.osd._recenter()
+        if self._using_d3d11_wid:
+            self._update_root_video_cutout()
+            self._sync_d3d11_video_window()
 
     def moveEvent(self, event):
         super().moveEvent(event)
-        if self.is_pip_mode and not self._applying_pip_geo:
+        if self.is_pip_mode and (not self._applying_pip_geo) and time.monotonic() >= self._pip_geo_guard_until:
             self._pip_geometry = self.geometry()
             self._pip_user_positioned = True
+        if self._using_d3d11_wid:
+            self._sync_d3d11_video_window()
 
     def _apply_scale(self, s: float):
         self._current_scale = s
@@ -5306,14 +7746,44 @@ class ApexMediaPlayer(QMainWindow):
         sb_min_h = max(20, round(26 * s))
 
         th = _get_theme(self.color_theme)
+        is_light = bool(th.get("is_light", False))
+        is_light_hud = is_light and (not self.is_video_fullscreen)
         gf = _glass_surface_factor(self.glass_mode, self.glass_opacity)
-        list_bg_a = max(12, min(220, round(148 * gf)))
+        list_bg_a = max(72, min(232, round(205 * gf))) if is_light else max(12, min(220, round(148 * gf)))
         list_rim_a = 86 if self.glass_mode in ("liquid", "clear") else (60 if self.glass_mode == "frosted" else 48)
         d_r, d_g, d_b = th["deep"]
-        a_r, a_g, a_b = th["accent"]
+        sel_r, sel_g, sel_b = th.get("slider_accent", th["accent"])
         s_r, s_g, s_b = th["surface"]
         text_muted = th["text_muted"]
-        text_title = th["text_title"]
+
+        widget_fg = "#1B222C" if is_light else "#D8E0DC"
+        title_hover_fg = "#0B0F15" if is_light else "#FFFFFF"
+        track_fg = "#12171E" if is_light_hud else "#F2F6F4"
+        time_fg = text_muted if is_light_hud else ("#C8D4CE" if is_light else text_muted)
+        readout_fg = text_muted if is_light_hud else ("#C8D4CE" if is_light else text_muted)
+        readout_hi = "#0B0F15" if is_light_hud else "#FFFFFF"
+        list_bg_css = f"rgba(255, 255, 255, {list_bg_a})" if is_light else f"rgba({d_r}, {d_g}, {d_b}, {list_bg_a})"
+        list_border_css = "rgba(24, 34, 48, 44)" if is_light else f"rgba(255, 255, 255, {list_rim_a})"
+        item_fg = "#28313D" if is_light else "#C4CECA"
+        item_hov_bg = "rgba(24, 34, 48, 16)" if is_light else "rgba(255, 255, 255, 18)"
+        item_hov_fg = "#0B0F15" if is_light else "#FFFFFF"
+        item_sel_bg = (
+            "rgba(206, 219, 236, 178)"
+            if is_light
+            else f"rgba({sel_r}, {sel_g}, {sel_b}, {115 if 'slider_accent' in th else 152})"
+        )
+        item_sel_border = (
+            "rgba(58, 76, 102, 82)"
+            if is_light
+            else (f"rgba({sel_r}, {sel_g}, {sel_b}, 190)" if "slider_accent" in th else "rgba(255, 255, 255, 76)")
+        )
+        item_sel_fg = "#0E1520" if is_light else "#FFFFFF"
+        sb_bg = "rgba(24, 34, 48, 18)" if is_light else "rgba(0, 0, 0, 44)"
+        sb_handle = "rgba(24, 34, 48, 58)" if is_light else "rgba(255, 255, 255, 52)"
+        sb_handle_hov = "rgba(24, 34, 48, 96)" if is_light else "rgba(255, 255, 255, 92)"
+        tt_bg = "rgba(252, 253, 255, 246)" if is_light else f"rgba({s_r}, {s_g}, {s_b}, 240)"
+        tt_fg = "#151A22" if is_light else "#F2F6F4"
+        tt_border = "rgba(24, 34, 48, 56)" if is_light else "rgba(255, 255, 255, 76)"
 
         self.setStyleSheet(f"""
             QMainWindow {{
@@ -5321,7 +7791,7 @@ class ApexMediaPlayer(QMainWindow):
             }}
             QWidget {{
                 background: transparent;
-                color: #D8E0DC;
+                color: {widget_fg};
                 font-family: "Segoe UI", "Ubuntu", sans-serif;
                 font-size: {font_base}px;
             }}
@@ -5338,20 +7808,20 @@ class ApexMediaPlayer(QMainWindow):
                 color: {text_muted};
             }}
             QLabel#titleText[hovered="true"] {{
-                color: #FFFFFF;
+                color: {title_hover_fg};
             }}
             QLabel#trackTitle {{
                 background: transparent;
                 font-size: {font_title}px;
                 font-weight: 600;
-                color: #F2F6F4;
+                color: {track_fg};
                 padding: 1px 4px;
             }}
             QLabel#timeLabel {{
                 background: transparent;
                 font-family: "Cascadia Mono", "Consolas", "Courier New", monospace;
                 font-size: {font_time}px;
-                color: {text_muted};
+                color: {time_fg};
                 min-width: {time_min_w}px;
             }}
             QLabel#pipTimeLabel {{
@@ -5368,18 +7838,18 @@ class ApexMediaPlayer(QMainWindow):
                 font-family: "Cascadia Mono", "Consolas", "Courier New", monospace;
                 font-size: {font_mini}px;
                 font-weight: 600;
-                color: {text_muted};
+                color: {readout_fg};
                 padding: 0px;
             }}
             QPushButton#miniReadout:hover {{
-                color: #FFFFFF;
+                color: {readout_hi};
             }}
             QPushButton#miniReadout[modified="true"] {{
-                color: #FFFFFF;
+                color: {readout_hi};
             }}
             QListWidget {{
-                background-color: rgba({d_r}, {d_g}, {d_b}, {list_bg_a});
-                border: 1px solid rgba(255, 255, 255, {list_rim_a});
+                background-color: {list_bg_css};
+                border: 1px solid {list_border_css};
                 border-radius: {list_r}px;
                 padding: {list_pad}px;
                 font-size: {font_list}px;
@@ -5389,31 +7859,31 @@ class ApexMediaPlayer(QMainWindow):
                 padding: {item_pv}px {item_ph}px;
                 border-radius: {item_r}px;
                 margin-bottom: 2px;
-                color: #C4CECA;
+                color: {item_fg};
                 background: transparent;
             }}
             QListWidget::item:hover {{
-                background-color: rgba(255, 255, 255, 18);
-                color: #FFFFFF;
+                background-color: {item_hov_bg};
+                color: {item_hov_fg};
             }}
             QListWidget::item:selected {{
-                background-color: rgba({a_r}, {a_g}, {a_b}, 152);
-                border: 1px solid rgba(255, 255, 255, 76);
-                color: #FFFFFF;
+                background-color: {item_sel_bg};
+                border: 1px solid {item_sel_border};
+                color: {item_sel_fg};
             }}
             QScrollBar:vertical {{
-                background: rgba(0, 0, 0, 44);
+                background: {sb_bg};
                 width: {sb_w}px;
                 margin: 4px 2px 4px 2px;
                 border-radius: {sb_r}px;
             }}
             QScrollBar::handle:vertical {{
-                background: rgba(255, 255, 255, 52);
+                background: {sb_handle};
                 min-height: {sb_min_h}px;
                 border-radius: {sb_r}px;
             }}
             QScrollBar::handle:vertical:hover {{
-                background: rgba(255, 255, 255, 92);
+                background: {sb_handle_hov};
             }}
             QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
                 height: 0px;
@@ -5422,9 +7892,9 @@ class ApexMediaPlayer(QMainWindow):
                 background: none;
             }}
             QToolTip {{
-                background-color: rgba({s_r}, {s_g}, {s_b}, 240);
-                color: #F2F6F4;
-                border: 1px solid rgba(255, 255, 255, 76);
+                background-color: {tt_bg};
+                color: {tt_fg};
+                border: 1px solid {tt_border};
                 border-radius: 6px;
                 padding: 4px 8px;
                 font-size: 12px;
@@ -5491,7 +7961,7 @@ class ApexMediaPlayer(QMainWindow):
             if sys.platform == "win32":
                 os.startfile(LOG_PATH)
             else:
-                subprocess.Popen(["xdg-open", LOG_PATH])
+                QDesktopServices.openUrl(QUrl.fromLocalFile(LOG_PATH))
             self.osd.show_message("LOG OPENED")
         except Exception as exc:
             log_event("ERROR", f"Failed to open log file: {exc}")
@@ -5509,7 +7979,7 @@ class ApexMediaPlayer(QMainWindow):
     def dropEvent(self, event):
         paths = [url.toLocalFile() for url in event.mimeData().urls() if url.isLocalFile()]
         if paths:
-            self.add_paths(paths)
+            self.add_paths(paths, warn_empty=True)
             event.acceptProposedAction()
 
     # --- Работа со списком ---
@@ -5517,21 +7987,32 @@ class ApexMediaPlayer(QMainWindow):
         media_glob = " ".join(f"*{ext}" for ext in sorted(MEDIA_EXTENSIONS))
         audio_glob = " ".join(f"*{ext}" for ext in sorted(AUDIO_EXTENSIONS))
         video_glob = " ".join(f"*{ext}" for ext in sorted(VIDEO_EXTENSIONS))
-        files, _ = QFileDialog.getOpenFileNames(
-            self,
-            f"{APP_NAME} — Media Files",
-            "",
-            f"Media ({media_glob});;Video ({video_glob});;Audio ({audio_glob});;All (*)",
-        )
+        self._auto_pip_timer.stop()
+        self._in_native_dialog = True
+        try:
+            files, _ = QFileDialog.getOpenFileNames(
+                self,
+                f"{APP_NAME} — Media Files",
+                "",
+                f"Media ({media_glob});;Video ({video_glob});;Audio ({audio_glob});;All (*)",
+            )
+        finally:
+            self._in_native_dialog = False
+            self._auto_pip_cooldown_until = max(self._auto_pip_cooldown_until, time.monotonic() + 0.35)
         if files:
-            self.add_paths(files)
+            self.add_paths(files, warn_empty=True)
 
-    def add_paths(self, paths: List[str], auto_play: bool = True) -> int:
+    def add_paths(self, paths: List[str], auto_play: bool = True, warn_empty: bool = False) -> int:
         added = 0
         first_new_item: Optional[QListWidgetItem] = None
         for path in paths:
             if os.path.isdir(path):
-                for entry in sorted(os.listdir(path)):
+                try:
+                    entries = sorted(os.listdir(path))
+                except OSError as exc:
+                    log_event("WARN", f"Failed to list folder '{path}': {exc}")
+                    continue
+                for entry in entries:
                     full = os.path.join(path, entry)
                     if os.path.isfile(full) and os.path.splitext(full)[1].lower() in MEDIA_EXTENSIONS:
                         item = self._append_track(full)
@@ -5547,10 +8028,12 @@ class ApexMediaPlayer(QMainWindow):
         if added > 0 and self.playlist.count() > 0:
             if auto_play and self.is_pip_mode and first_new_item is not None and bool(first_new_item.data(TRACK_IS_VIDEO_ROLE)):
                 self.play_item(first_new_item)
-            elif self.current_item is None:
+            elif self._resolve_current_item() is None:
                 self.playlist.setCurrentRow(0)
                 if auto_play and added == 1 and first_new_item is not None and bool(first_new_item.data(TRACK_IS_VIDEO_ROLE)):
                     self.play_item(first_new_item)
+        elif warn_empty and paths:
+            self.osd.show_message("UNSUPPORTED FORMAT", 1600)
         return added
 
     def _append_track(self, file_path: str) -> QListWidgetItem:
@@ -5561,6 +8044,7 @@ class ApexMediaPlayer(QMainWindow):
         item.setData(Qt.ItemDataRole.UserRole, file_path)
         item.setData(TRACK_NAME_ROLE, name)
         item.setData(TRACK_IS_VIDEO_ROLE, is_video)
+        item.setData(TRACK_ACTIVE_ROLE, False)
         self.playlist.addItem(item)
         return item
 
@@ -5607,8 +8091,11 @@ class ApexMediaPlayer(QMainWindow):
 
     def _ensure_video_output(self):
         if not self._video_output_attached:
-            v_item = self.video_view.ensure_video_item()
-            self.player.setVideoOutput(v_item)
+            if self._using_d3d11_wid and self._d3d11_window is not None:
+                self.player.setVideoOutput(self._d3d11_window)
+            else:
+                v_item = self.video_view.ensure_video_item()
+                self.player.setVideoOutput(v_item)
             self._video_output_attached = True
 
     def _set_video_mode(self, enabled: bool):
@@ -5629,69 +8116,99 @@ class ApexMediaPlayer(QMainWindow):
                 if self.width() < 780 or self.height() < 600:
                     self._normal_geo_before_video = self.size()
                     self.resize(max(self.width(), 860), max(self.height(), 640))
+            self.main_layout.activate()
+            self._update_root_video_cutout()
+            self._sync_d3d11_video_window(force_zorder=True)
             QTimer.singleShot(0, self.video_view._sync_video_size)
+            QTimer.singleShot(0, lambda: self._on_video_geometry_changed())
         else:
             if self.is_video_fullscreen:
                 self.exit_fullscreen()
             if self.is_pip_mode:
                 self.exit_pip()
             self.video_view.hide()
+            self._update_root_video_cutout()
+            self._sync_d3d11_video_window(force_hide=True)
             self._sync_playlist_visibility(adjust_window=False)
             if self._normal_geo_before_video is not None and not self.isMaximized():
                 self.resize(self._normal_geo_before_video)
                 self._normal_geo_before_video = None
         self._update_power_keep_awake()
 
+    def _reset_playback_to_idle(self):
+        self._play_req_id += 1
+        self._save_current_position()
+        self._fade_settle_timer.stop()
+        self._fade_timer.stop()
+        self._fade_on_done = None
+        self._key_seek_timer.stop()
+        self._pending_key_seek_pos = None
+        self._resume_verify_timer.stop()
+        self._resume_verify_pos = None
+        self._resume_verify_path = None
+        self._pending_resume_pos = None
+        self._pending_resume_path = None
+        self.is_seeking = False
+        self._cancel_transcode()
+        self.player.stop()
+        self.player.setSource(QUrl())
+        self._fade_gain = 1.0
+        self._sync_audio_output()
+        self.current_item = None
+        self._active_source_path = None
+        self._last_known_pos = 0
+        self._last_known_dur = 0
+        self.track_label.setText("—")
+        self.seek_slider.setRange(0, 0)
+        self.seek_slider.setValue(0)
+        self.pip_seek_slider.setRange(0, 0)
+        self.pip_seek_slider.setValue(0)
+        self._set_current_time_text("00:00")
+        self.time_total.setText("00:00")
+        self._set_video_mode(False)
+
     def remove_selected(self):
         item = self.playlist.currentItem()
         if not item:
             return
-        if item is self.current_item:
-            self._play_req_id += 1
-            self._save_current_position()
-            self._pending_resume_pos = None
-            self._pending_resume_path = None
-            self._cancel_transcode()
-            self.player.stop()
-            self.player.setSource(QUrl())
-            self.current_item = None
-            self._active_source_path = None
-            self.track_label.setText("—")
-            self.seek_slider.setValue(0)
-            self.pip_seek_slider.setValue(0)
-            self.time_current.setText("00:00")
-            self.time_total.setText("00:00")
-            self.pip_time_label.setText("00:00")
-            self._set_video_mode(False)
+        cur = self._resolve_current_item()
+        if item is cur or bool(item.data(TRACK_ACTIVE_ROLE)):
+            self._reset_playback_to_idle()
         row = self.playlist.row(item)
         self.playlist.takeItem(row)
 
     def clear_playlist(self):
-        self._play_req_id += 1
-        self._save_current_position()
-        self._pending_resume_pos = None
-        self._pending_resume_path = None
-        self._cancel_transcode()
-        self.player.stop()
-        self.player.setSource(QUrl())
-        self.current_item = None
-        self._active_source_path = None
+        self._reset_playback_to_idle()
         self.playlist.clear()
-        self.track_label.setText("—")
-        self.seek_slider.setValue(0)
-        self.pip_seek_slider.setValue(0)
-        self.time_current.setText("00:00")
-        self.time_total.setText("00:00")
-        self.pip_time_label.setText("00:00")
-        self._set_video_mode(False)
 
     # --- Автоматический кодек-фолбэк через полный FFmpeg ---
     def _cancel_transcode(self):
-        if self._transcode_worker is not None:
-            if self._transcode_worker.isRunning():
-                self._transcode_worker.cancel()
-                self._transcode_worker.wait(500)
-            self._transcode_worker = None
+        worker = self._transcode_worker
+        self._transcode_worker = None
+        if hasattr(self, "osd") and self.osd.isVisible() and self.osd.text() == "DECODING CODEC...":
+            self.osd.hide()
+        if worker is None:
+            return
+        try:
+            worker.finished_ok.disconnect(self._on_transcode_ok)
+        except Exception:
+            pass
+        try:
+            worker.finished_err.disconnect(self._on_transcode_err)
+        except Exception:
+            pass
+        if worker.isRunning():
+            worker.cancel()
+            if not worker.wait(300):
+                worker.force_kill()
+                worker.wait(400)
+            if worker.isRunning():
+                self._dying_transcode_workers.append(worker)
+                worker.finished.connect(
+                    lambda w=worker: self._dying_transcode_workers.remove(w)
+                    if w in self._dying_transcode_workers
+                    else None
+                )
 
     def _start_ffmpeg_fallback(self, src_path: str, is_video: bool, reason: str):
         if not self.ffmpeg_exe:
@@ -5729,6 +8246,8 @@ class ApexMediaPlayer(QMainWindow):
         worker.start()
 
     def _on_transcode_ok(self, original_path: str, converted_path: str):
+        if self._cleaned_up:
+            return
         self._transcode_cache[original_path] = converted_path
         log_event("INFO", f"FFmpeg codec conversion succeeded: {original_path} -> {converted_path}")
         if self._active_source_path == original_path:
@@ -5737,31 +8256,64 @@ class ApexMediaPlayer(QMainWindow):
             self.player.play()
 
     def _on_transcode_err(self, original_path: str, err_text: str):
+        if self._cleaned_up:
+            return
         log_event("ERROR", f"FFmpeg codec conversion failed for '{original_path}': {err_text}")
         if self._active_source_path == original_path:
             self.track_label.setText("ERR: unsupported format (press L for log)")
             self.osd.show_message("ERR — PRESS L FOR LOG", 2600)
 
     # --- Воспроизведение ---
-    def _highlight_item(self, item: Optional[QListWidgetItem]):
-        if self.current_item is not None and self.playlist.row(self.current_item) != -1:
-            base_name = self.current_item.data(TRACK_NAME_ROLE) or self.current_item.text()
-            self.current_item.setText(base_name)
-            font = self.current_item.font()
-            font.setBold(False)
-            self.current_item.setFont(font)
-            self.current_item.setForeground(QColor("#BDC9C2"))
-
-        self.current_item = item
-
+    def _resolve_current_item(self) -> Optional[QListWidgetItem]:
+        """Return the active QListWidgetItem safely even after Qt InternalMove clones/deletes rows."""
+        item = self.current_item
         if item is not None:
-            base_name = item.data(TRACK_NAME_ROLE) or item.text()
-            item.setText(f"▸  {base_name}")
-            font = item.font()
+            try:
+                if self.playlist.row(item) != -1:
+                    return item
+            except RuntimeError:
+                pass
+        for idx in range(self.playlist.count()):
+            cand = self.playlist.item(idx)
+            if cand is not None and bool(cand.data(TRACK_ACTIVE_ROLE)):
+                self.current_item = cand
+                return cand
+        self.current_item = None
+        return None
+
+    def _on_playlist_rows_moved(self, *_args):
+        self._resolve_current_item()
+
+    def _highlight_item(self, item: Optional[QListWidgetItem]):
+        prev = self._resolve_current_item()
+        if prev is not None:
+            base_name = prev.data(TRACK_NAME_ROLE) or prev.text()
+            prev.setText(base_name)
+            font = prev.font()
+            font.setBold(False)
+            prev.setFont(font)
+            prev.setData(Qt.ItemDataRole.ForegroundRole, None)
+            prev.setData(TRACK_ACTIVE_ROLE, False)
+
+        valid_item: Optional[QListWidgetItem] = None
+        if item is not None:
+            try:
+                if self.playlist.row(item) != -1:
+                    valid_item = item
+            except RuntimeError:
+                valid_item = None
+
+        self.current_item = valid_item
+
+        if valid_item is not None:
+            base_name = valid_item.data(TRACK_NAME_ROLE) or valid_item.text()
+            valid_item.setText(f"▸  {base_name}")
+            font = valid_item.font()
             font.setBold(True)
-            item.setFont(font)
-            item.setForeground(QColor("#FFFFFF"))
-            self.playlist.setCurrentItem(item)
+            valid_item.setFont(font)
+            valid_item.setData(Qt.ItemDataRole.ForegroundRole, None)
+            valid_item.setData(TRACK_ACTIVE_ROLE, True)
+            self.playlist.setCurrentItem(valid_item)
 
     def play_selected(self):
         item = self.playlist.currentItem()
@@ -5775,12 +8327,13 @@ class ApexMediaPlayer(QMainWindow):
         self._last_known_pos = 0
         self.seek_slider.setValue(0)
         self.pip_seek_slider.setValue(0)
-        self.time_current.setText("00:00")
-        self.pip_time_label.setText("00:00")
+        self._set_current_time_text("00:00")
         self._perform_clean_seek(0)
         self.osd.show_message("START  00:00", 1200)
 
     def _try_apply_pending_resume(self):
+        if self._cleaned_up:
+            return
         pos = self._pending_resume_pos
         target_path = self._pending_resume_path
         if pos is None or target_path != self._active_source_path:
@@ -5812,8 +8365,7 @@ class ApexMediaPlayer(QMainWindow):
         self.seek_slider.setValue(pos)
         self.pip_seek_slider.setValue(pos)
         t_str = format_time(pos)
-        self.time_current.setText(t_str)
-        self.pip_time_label.setText(t_str)
+        self._set_current_time_text(t_str)
         self.osd.show_message(f"RESUME  {t_str}", 1800)
 
         self._resume_verify_pos = pos
@@ -5822,6 +8374,8 @@ class ApexMediaPlayer(QMainWindow):
         self._resume_verify_timer.start(110)
 
     def _verify_pending_resume(self):
+        if self._cleaned_up:
+            return
         target_pos = self._resume_verify_pos
         target_path = self._resume_verify_path
         if target_pos is None or target_path != self._active_source_path:
@@ -5844,7 +8398,7 @@ class ApexMediaPlayer(QMainWindow):
             self._silence_and_settle_fade_in(35, 65)
 
     def _begin_playback(self, req_id: int, play_path: str):
-        if req_id != self._play_req_id:
+        if self._cleaned_up or req_id != self._play_req_id:
             return
         if not os.path.exists(play_path):
             return
@@ -5872,6 +8426,9 @@ class ApexMediaPlayer(QMainWindow):
             return
 
         # Полная остановка происходит уже в тишине — без щелчков и похрустываний
+        self._fade_settle_timer.stop()
+        self._fade_timer.stop()
+        self._fade_on_done = None
         self._fade_gain = 0.0
         self._sync_audio_output()
         self.player.stop()
@@ -5883,6 +8440,12 @@ class ApexMediaPlayer(QMainWindow):
         self._active_is_video = is_video
         self._last_known_pos = 0
         self._last_known_dur = 0
+        self.seek_slider.setRange(0, 0)
+        self.seek_slider.setValue(0)
+        self.pip_seek_slider.setRange(0, 0)
+        self.pip_seek_slider.setValue(0)
+        self._set_current_time_text("00:00")
+        self.time_total.setText("00:00")
         self._resume_verify_timer.stop()
         self._resume_verify_pos = None
         self._resume_verify_path = None
@@ -5900,7 +8463,7 @@ class ApexMediaPlayer(QMainWindow):
         ext = os.path.splitext(path)[1].lower()
         if path in self._transcode_cache and os.path.exists(self._transcode_cache[path]):
             play_path = self._transcode_cache[path]
-        elif ext in PREFER_FFMPEG_EXTENSIONS and self.ffmpeg_exe:
+        elif (not self._using_mpv) and ext in PREFER_FFMPEG_EXTENSIONS and self.ffmpeg_exe:
             self._start_ffmpeg_fallback(path, is_video, f"pre-decode {ext}")
             return
         else:
@@ -5938,15 +8501,28 @@ class ApexMediaPlayer(QMainWindow):
         else:
             do_switch()
 
+    def _do_deferred_pause(self):
+        if not self._cleaned_up:
+            self.player.pause()
+
     def toggle_play(self):
         state = self.player.playbackState()
         if state == QMediaPlayer.PlaybackState.PlayingState:
+            if self._fade_timer.isActive() and self._fade_on_done == self._do_deferred_pause:
+                self._start_audio_fade(1.0, 50)
+                return
             self._save_current_position(force=True)
             if self._fade_gain > 0.05 and not self.is_muted:
-                self._start_audio_fade(0.0, 24, on_done=self.player.pause)
+                self._start_audio_fade(0.0, 24, on_done=self._do_deferred_pause)
             else:
+                self._fade_settle_timer.stop()
+                self._fade_timer.stop()
+                self._fade_on_done = None
                 self.player.pause()
         elif state == QMediaPlayer.PlaybackState.PausedState:
+            self._fade_settle_timer.stop()
+            self._fade_timer.stop()
+            self._fade_on_done = None
             self._fade_gain = 0.0
             self._sync_audio_output()
             self.player.setPlaybackRate(self.speed_percent / 100.0)
@@ -5963,7 +8539,8 @@ class ApexMediaPlayer(QMainWindow):
         if count == 0:
             return
 
-        current_row = self.playlist.row(self.current_item) if self.current_item else -1
+        cur = self._resolve_current_item()
+        current_row = self.playlist.row(cur) if cur is not None else -1
         next_row = current_row + 1
 
         if next_row >= count:
@@ -5978,24 +8555,30 @@ class ApexMediaPlayer(QMainWindow):
         if count == 0:
             return
 
-        current_row = self.playlist.row(self.current_item) if self.current_item else 0
+        cur = self._resolve_current_item()
+        current_row = self.playlist.row(cur) if cur is not None else 0
         prev_row = (current_row - 1) % count
         self.play_item(self.playlist.item(prev_row))
 
     def _perform_clean_seek(self, target_pos: int):
+        if self._cleaned_up:
+            return
         self._pending_resume_pos = None
         self._pending_resume_path = None
         self._resume_verify_timer.stop()
         self._resume_verify_pos = None
         self._resume_verify_path = None
 
+        req_id = self._play_req_id
         is_playing = self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
 
         def _do_jump():
+            if self._cleaned_up or req_id != self._play_req_id:
+                return
             self._last_known_pos = target_pos
             self.player.setPosition(target_pos)
             self._save_current_position(override_pos=target_pos, force=True, allow_clear_start=True)
-            if is_playing:
+            if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
                 self._silence_and_settle_fade_in(65, 60)
             else:
                 self._fade_gain = 1.0
@@ -6023,13 +8606,12 @@ class ApexMediaPlayer(QMainWindow):
 
         # Сразу мягко приглушаем звук и обновляем ползунок; при серии нажатий перемотка схлопнется в один чистый прыжок
         if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState and self._fade_gain > 0.05 and not self.is_muted:
-            self._start_audio_fade(0.0, 18)
+            self._start_audio_fade(0.0, 18, preserve_pending_cb=True)
 
         self.seek_slider.setValue(new_pos)
         self.pip_seek_slider.setValue(new_pos)
         t_str = format_time(new_pos)
-        self.time_current.setText(t_str)
-        self.pip_time_label.setText(t_str)
+        self._set_current_time_text(t_str)
         sign = "+" if delta_ms > 0 else "−"
         self.osd.show_message(f"{sign}{abs(delta_ms) // 1000}s   {t_str}")
         self._key_seek_timer.start()
@@ -6046,6 +8628,7 @@ class ApexMediaPlayer(QMainWindow):
     def open_speed_picker(self):
         self._auto_pip_timer.stop()
         dlg = SpeedControlPopup(self, self.color_theme, self.speed_percent)
+        dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         anchor = self.btn_speed_readout.mapToGlobal(QPoint(0, 0))
         screen = self.screen() or QApplication.primaryScreen()
         avail = screen.availableGeometry() if screen is not None else QRect(0, 0, 1920, 1080)
@@ -6130,7 +8713,7 @@ class ApexMediaPlayer(QMainWindow):
 
     def on_pip_volume_end(self):
         self.is_adjusting_volume = False
-        if self.is_pip_mode:
+        if not self._cleaned_up and self.is_pip_mode:
             self._pip_idle_timer.start()
 
     def change_volume(self, delta: int):
@@ -6172,18 +8755,76 @@ class ApexMediaPlayer(QMainWindow):
         self.pip_btn_vol_icon.set_icon_name(icon_name)
         self.btn_vol_readout.setText(readout)
 
-    # --- Дорожки в видео (MKV/MP4) ---
+    # --- Audio & Subtitle tracks (MKV/MP4) ---
+    def _format_track_label(self, meta, index: int, prefix: str = "Track") -> str:
+        lang_str = ""
+        title_str = ""
+        try:
+            lang_val = meta.value(QMediaMetaData.Key.Language)
+            if lang_val is not None:
+                if QLocale is not None and isinstance(lang_val, QLocale.Language):
+                    if lang_val not in (QLocale.Language.AnyLanguage, QLocale.Language.C):
+                        lang_str = QLocale.languageToString(lang_val)
+                else:
+                    s = str(lang_val).strip()
+                    if s and s.lower() not in ("anylanguage", "c", "none", "unknown"):
+                        lang_str = s
+        except Exception:
+            pass
+        try:
+            t_val = meta.stringValue(QMediaMetaData.Key.Title)
+            if t_val:
+                title_str = str(t_val).strip()
+        except Exception:
+            pass
+        if lang_str and title_str:
+            if lang_str.lower() in title_str.lower():
+                return title_str[:44]
+            return f"{lang_str} · {title_str}"[:44]
+        if title_str:
+            return title_str[:44]
+        if lang_str:
+            return lang_str[:44]
+        return f"{prefix} {index + 1}"
+
+    def select_audio_track(self, index: int):
+        if not hasattr(self.player, "audioTracks"):
+            return
+        tracks = self.player.audioTracks()
+        if not tracks or index < 0 or index >= len(tracks):
+            return
+        self.player.setActiveAudioTrack(index)
+        label = self._format_track_label(tracks[index], index, "Track")
+        self.osd.show_message(f"AUDIO  {index + 1}/{len(tracks)} · {label}", 1800)
+
+    def select_subtitle_track(self, index: int):
+        if not hasattr(self.player, "subtitleTracks"):
+            return
+        tracks = self.player.subtitleTracks()
+        if index < 0:
+            self.player.setActiveSubtitleTrack(-1)
+            self.osd.show_message("SUBS  OFF", 1400)
+            return
+        if not tracks or index >= len(tracks):
+            return
+        self.player.setActiveSubtitleTrack(index)
+        label = self._format_track_label(tracks[index], index, "Sub")
+        self.osd.show_message(f"SUBS  {index + 1}/{len(tracks)} · {label}", 1800)
+
     def cycle_audio_track(self):
         if not hasattr(self.player, "audioTracks"):
             return
         tracks = self.player.audioTracks()
-        if len(tracks) <= 1:
-            self.osd.show_message("AUDIO  1 / 1")
+        if not tracks:
+            self.osd.show_message("AUDIO  NONE")
+            return
+        if len(tracks) == 1:
+            label = self._format_track_label(tracks[0], 0, "Track")
+            self.osd.show_message(f"AUDIO  1/1 · {label}", 1600)
             return
         cur = self.player.activeAudioTrack()
         nxt = (cur + 1) % len(tracks)
-        self.player.setActiveAudioTrack(nxt)
-        self.osd.show_message(f"AUDIO  {nxt + 1} / {len(tracks)}")
+        self.select_audio_track(nxt)
 
     def cycle_subtitle_track(self):
         if not hasattr(self.player, "subtitleTracks"):
@@ -6199,11 +8840,99 @@ class ApexMediaPlayer(QMainWindow):
             nxt = cur + 1
         else:
             nxt = -1
-        self.player.setActiveSubtitleTrack(nxt)
-        if nxt < 0:
-            self.osd.show_message("SUBS  OFF")
+        self.select_subtitle_track(nxt)
+
+    def show_video_context_menu(self, global_pos: QPoint):
+        self._auto_pip_timer.stop()
+        self.end_hold_speed()
+        if self.is_video_fullscreen:
+            self._fs_idle_timer.stop()
+            self.unsetCursor()
+        th = _get_theme(self.color_theme)
+        is_light = bool(th.get("is_light", False))
+        sr, sg, sb = th["surface"]
+        ar, ag, ab = th.get("slider_accent_hi", th["accent_hi"])
+        if is_light:
+            menu_css = (
+                "QMenu { background-color: rgba(248, 250, 253, 246);"
+                " color: #151A22; border: 1px solid rgba(24, 34, 48, 56);"
+                " border-radius: 8px; padding: 5px; font-size: 12px; }"
+                "QMenu::item { padding: 6px 20px 6px 14px; border-radius: 5px; }"
+                "QMenu::item:selected { background-color: rgba(208, 221, 238, 220); color: #0F1722; }"
+                "QMenu::item:disabled { color: rgba(92, 104, 118, 130); }"
+                "QMenu::separator { height: 1px; background: rgba(24, 34, 48, 24); margin: 4px 8px; }"
+            )
         else:
-            self.osd.show_message(f"SUBS  {nxt + 1} / {len(tracks)}")
+            menu_css = (
+                f"QMenu {{ background-color: rgba({sr}, {sg}, {sb}, 242);"
+                f" color: {th['text_title']}; border: 1px solid rgba({ar}, {ag}, {ab}, 130);"
+                f" border-radius: 8px; padding: 5px; font-size: 12px; }}"
+                f"QMenu::item {{ padding: 6px 20px 6px 14px; border-radius: 5px; }}"
+                f"QMenu::item:selected {{ background-color: rgba({ar}, {ag}, {ab}, 95); color: #FFFFFF; }}"
+                f"QMenu::item:disabled {{ color: rgba(180, 195, 188, 120); }}"
+                f"QMenu::separator {{ height: 1px; background: rgba(255, 255, 255, 28); margin: 4px 8px; }}"
+            )
+        menu = QMenu(self)
+        menu.setAttribute(Qt.WidgetAttribute.WA_NoMouseReplay, True)
+        menu.setStyleSheet(menu_css)
+
+        # Audio Tracks submenu
+        audio_menu = menu.addMenu("Audio Track (A)")
+        audio_menu.setAttribute(Qt.WidgetAttribute.WA_NoMouseReplay, True)
+        audio_menu.setStyleSheet(menu_css)
+        a_tracks = self.player.audioTracks() if hasattr(self.player, "audioTracks") else []
+        a_cur = self.player.activeAudioTrack() if hasattr(self.player, "activeAudioTrack") else -1
+        if a_tracks:
+            for idx, meta in enumerate(a_tracks):
+                lbl = f"{idx + 1}. {self._format_track_label(meta, idx, 'Track')}"
+                act = QAction(lbl, audio_menu)
+                act.setCheckable(True)
+                act.setChecked(idx == a_cur)
+                act.triggered.connect(lambda _c=False, i=idx: self.select_audio_track(i))
+                audio_menu.addAction(act)
+        else:
+            empty_a = QAction("No audio tracks", audio_menu)
+            empty_a.setEnabled(False)
+            audio_menu.addAction(empty_a)
+
+        # Subtitles submenu
+        sub_menu = menu.addMenu("Subtitles (S)")
+        sub_menu.setAttribute(Qt.WidgetAttribute.WA_NoMouseReplay, True)
+        sub_menu.setStyleSheet(menu_css)
+        s_tracks = self.player.subtitleTracks() if hasattr(self.player, "subtitleTracks") else []
+        s_cur = self.player.activeSubtitleTrack() if hasattr(self.player, "activeSubtitleTrack") else -1
+        off_act = QAction("Off", sub_menu)
+        off_act.setCheckable(True)
+        off_act.setChecked(s_cur < 0)
+        off_act.triggered.connect(lambda _c=False: self.select_subtitle_track(-1))
+        sub_menu.addAction(off_act)
+        if s_tracks:
+            sub_menu.addSeparator()
+            for idx, meta in enumerate(s_tracks):
+                lbl = f"{idx + 1}. {self._format_track_label(meta, idx, 'Sub')}"
+                act = QAction(lbl, sub_menu)
+                act.setCheckable(True)
+                act.setChecked(idx == s_cur)
+                act.triggered.connect(lambda _c=False, i=idx: self.select_subtitle_track(i))
+                sub_menu.addAction(act)
+
+        menu.addSeparator()
+
+        pip_act = QAction("Exit Mini PiP (I)" if self.is_pip_mode else "Mini PiP (I)", menu)
+        pip_act.triggered.connect(self.toggle_pip)
+        menu.addAction(pip_act)
+
+        fs_act = QAction("Exit Fullscreen (F)" if self.is_video_fullscreen else "Fullscreen (F)", menu)
+        fs_act.triggered.connect(self.toggle_fullscreen)
+        menu.addAction(fs_act)
+
+        self.video_view.set_context_menu_open(True)
+        try:
+            menu.exec(global_pos)
+        finally:
+            self.video_view.set_context_menu_open(False, suppress_sec=0.18)
+        if self.is_video_fullscreen and self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            self._fs_idle_timer.start()
 
     # --- Сигналы плеера ---
     def on_has_video_changed(self, has_video: bool):
@@ -6236,7 +8965,10 @@ class ApexMediaPlayer(QMainWindow):
         else:
             self.end_hold_speed()
             self._resume_save_timer.stop()
-            if state == QMediaPlayer.PlaybackState.PausedState:
+            if (
+                state == QMediaPlayer.PlaybackState.PausedState
+                and self.player.mediaStatus() != QMediaPlayer.MediaStatus.EndOfMedia
+            ):
                 self._save_current_position(force=True)
 
         if self.is_video_fullscreen:
@@ -6254,21 +8986,45 @@ class ApexMediaPlayer(QMainWindow):
 
     def on_media_status_changed(self, status):
         if status in (QMediaPlayer.MediaStatus.LoadedMedia, QMediaPlayer.MediaStatus.BufferedMedia):
-            if self.speed_percent != 100:
-                QTimer.singleShot(0, lambda: self.player.setPlaybackRate(self.speed_percent / 100.0))
+            if self.speed_percent != 100 and not self._is_hold_speed_active:
+                QTimer.singleShot(
+                    0,
+                    lambda: self.player.setPlaybackRate(self.speed_percent / 100.0)
+                    if (not self._cleaned_up and not self._is_hold_speed_active)
+                    else None,
+                )
             if self._pending_resume_pos is not None:
                 QTimer.singleShot(25, self._try_apply_pending_resume)
-            elif self._fade_gain < 0.99 and not self.is_seeking and self._resume_verify_pos is None and not self._fade_timer.isActive() and not self._fade_settle_timer.isActive():
+            elif (
+                self._fade_gain < 0.99
+                and self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+                and not self.is_seeking
+                and self._resume_verify_pos is None
+                and not self._fade_timer.isActive()
+                and not self._fade_settle_timer.isActive()
+            ):
                 self._silence_and_settle_fade_in(50, 60)
         elif status == QMediaPlayer.MediaStatus.EndOfMedia:
             if self._active_source_path:
                 self.resume_store.clear_position(self._active_source_path)
             self._last_known_pos = 0
-            QTimer.singleShot(0, lambda: self.play_next(auto=True))
+            rid = self._play_req_id
+            QTimer.singleShot(
+                0,
+                lambda r=rid: self.play_next(auto=True)
+                if (
+                    r == self._play_req_id
+                    and not self.is_seeking
+                    and self._pending_key_seek_pos is None
+                    and self.player.mediaStatus() == QMediaPlayer.MediaStatus.EndOfMedia
+                )
+                else None,
+            )
 
     def on_player_error(self, error, error_string):
         src = self._active_source_path
-        log_event("ERROR", f"QMediaPlayer error ({error}) on '{src}': {error_string}")
+        eng = "libmpv" if self._using_mpv else "QMediaPlayer"
+        log_event("ERROR", f"{eng} error ({error}) on '{src}': {error_string}")
         if src and self.ffmpeg_exe and src not in self._transcode_attempted:
             self._start_ffmpeg_fallback(src, self._active_is_video, f"{error}: {error_string}")
         elif error_string:
@@ -6284,6 +9040,12 @@ class ApexMediaPlayer(QMainWindow):
         if duration > 0 and self._pending_resume_pos is not None:
             QTimer.singleShot(25, self._try_apply_pending_resume)
 
+    def _set_current_time_text(self, text: str, update_pip: bool = True):
+        self._last_time_str = text
+        self.time_current.setText(text)
+        if update_pip:
+            self.pip_time_label.setText(text)
+
     def on_position_changed(self, position: int):
         if self._pending_resume_pos is not None and self.player.duration() > 0:
             self._try_apply_pending_resume()
@@ -6293,13 +9055,20 @@ class ApexMediaPlayer(QMainWindow):
         if position > 0:
             self._last_known_pos = position
         if not self.is_seeking and self._pending_key_seek_pos is None:
-            self.seek_slider.setValue(position)
-            self.pip_seek_slider.setValue(position)
-            t_str = format_time(position)
-            self.time_current.setText(t_str)
-            self.pip_time_label.setText(t_str)
+            if self.is_pip_mode:
+                if self.pip_seek_slider.isVisible() and self.pip_seek_slider.value() != position:
+                    self.pip_seek_slider.setValue(position)
+            elif self.seek_slider.isVisible() and self.seek_slider.value() != position:
+                self.seek_slider.setValue(position)
+            hud_visible = self.pip_bottom_bar.isVisible() if self.is_pip_mode else self.dock_container.isVisible()
+            if hud_visible:
+                t_str = format_time(position)
+                if t_str != self._last_time_str:
+                    self._set_current_time_text(t_str, update_pip=self.is_pip_mode)
 
     def on_seek_start(self):
+        if self._cleaned_up:
+            return
         self.is_seeking = True
         self._pending_resume_pos = None
         self._pending_resume_path = None
@@ -6308,20 +9077,26 @@ class ApexMediaPlayer(QMainWindow):
         self._resume_verify_path = None
         # Мягко приглушаем звук на время перетаскивания ползунка, чтобы убрать любой хруст
         if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState and not self.is_muted:
-            self._start_audio_fade(0.0, 22)
+            self._start_audio_fade(0.0, 22, preserve_pending_cb=True)
 
     def on_seek_move(self, position: int):
-        t_str = format_time(position)
-        self.time_current.setText(t_str)
-        self.pip_time_label.setText(t_str)
+        if self._cleaned_up:
+            return
+        self._set_current_time_text(format_time(position))
 
     def on_seek_end(self):
+        if self._cleaned_up or not self.is_seeking:
+            self.is_seeking = False
+            return
         self.is_seeking = False
         val = self.seek_slider.value()
         self.pip_seek_slider.setValue(val)
         self._perform_clean_seek(val)
 
     def on_pip_seek_end(self):
+        if self._cleaned_up or not self.is_seeking:
+            self.is_seeking = False
+            return
         self.is_seeking = False
         val = self.pip_seek_slider.value()
         self.seek_slider.setValue(val)
@@ -6425,16 +9200,9 @@ def _create_windows_shortcut(
 def _windows_desktop_dir() -> str:
     if sys.platform == "win32":
         try:
-            res = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", "[Environment]::GetFolderPath('Desktop')"],
-                capture_output=True,
-                text=True,
-                creationflags=0x08000000,
-                timeout=8,
-            )
-            p = res.stdout.strip()
-            if p and os.path.isdir(p):
-                return p
+            buf = ctypes.create_unicode_buffer(260)
+            if ctypes.windll.shell32.SHGetFolderPathW(None, 0x0010, None, 0, buf) == 0 and os.path.isdir(buf.value):
+                return buf.value
         except Exception:
             pass
     return os.path.join(os.path.expanduser("~"), "Desktop")
@@ -6541,45 +9309,86 @@ def _is_safe_folder_to_delete(folder: str) -> bool:
     return any(os.path.exists(os.path.join(folder, m)) for m in markers)
 
 
+_INSTALL_OWNED_FILES = (
+    f"{APP_EXE_BASENAME}.exe",
+    "01gate_player.ico",
+    APP_SCRIPT_NAME,
+    f"{APP_EXE_BASENAME}.bat",
+    f"Uninstall_{APP_EXE_BASENAME}.bat",
+    "01gate_player_errors.log",
+    "libmpv-2.dll",
+    "mpv-2.dll",
+)
+_INSTALL_OWNED_DIRS = ("_internal", "assets")
+_INSTALL_ALLOWED_LOWER = {n.lower() for n in _INSTALL_OWNED_FILES} | {d.lower() for d in _INSTALL_OWNED_DIRS}
+
+
+def _cleanup_install_dir_now(install_dir: str) -> bool:
+    """Synchronously remove an installed copy when invoked from an external setup process (prevents Uninstall->Install race)."""
+    if not install_dir or not os.path.isdir(install_dir):
+        return True
+    if not _is_safe_folder_to_delete(install_dir):
+        return False
+    try:
+        entries = {e.lower() for e in os.listdir(install_dir)}
+        if entries.issubset(_INSTALL_ALLOWED_LOWER):
+            for _ in range(6):
+                shutil.rmtree(install_dir, ignore_errors=True)
+                if not os.path.exists(install_dir):
+                    return True
+                time.sleep(0.2)
+            return not os.path.exists(install_dir)
+
+        for name in _INSTALL_OWNED_FILES:
+            p = os.path.join(install_dir, name)
+            if os.path.isfile(p):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+        for sub_d in _INSTALL_OWNED_DIRS:
+            p_d = os.path.join(install_dir, sub_d)
+            if os.path.isdir(p_d):
+                shutil.rmtree(p_d, ignore_errors=True)
+
+        leftovers = any(os.path.exists(os.path.join(install_dir, n)) for n in _INSTALL_OWNED_FILES) or any(
+            os.path.isdir(os.path.join(install_dir, d)) for d in _INSTALL_OWNED_DIRS
+        )
+        return not leftovers
+    except Exception:
+        return False
+
+
 def _schedule_install_dir_cleanup(install_dir: str) -> None:
     """Delete install directory ~1.5s after process exit so the executable file handle is released."""
     if sys.platform != "win32" or not install_dir or not os.path.isdir(install_dir):
         return
     try:
         if _is_safe_folder_to_delete(install_dir):
-            allowed_names = {
-                f"{APP_EXE_BASENAME.lower()}.exe",
-                "_internal",
-                "assets",
-                "01gate_player.ico",
-                APP_SCRIPT_NAME.lower(),
-                f"{APP_EXE_BASENAME.lower()}.bat",
-                f"uninstall_{APP_EXE_BASENAME.lower()}.bat",
-                "01gate_player_errors.log",
-            }
             entries = {e.lower() for e in os.listdir(install_dir)}
-            if entries.issubset(allowed_names):
-                cmd = f'ping 127.0.0.1 -n 3 >nul & rmdir /s /q "{install_dir}"'
+            if entries.issubset(_INSTALL_ALLOWED_LOWER):
+                cmd = (
+                    f'ping 127.0.0.1 -n 3 >nul & '
+                    f'for /l %i in (1,1,15) do @if exist "{install_dir}" '
+                    f'(rmdir /s /q "{install_dir}" 2>nul & ping 127.0.0.1 -n 2 >nul)'
+                )
             else:
                 del_parts = []
-                for name in (
-                    f"{APP_EXE_BASENAME}.exe",
-                    "01gate_player.ico",
-                    APP_SCRIPT_NAME,
-                    f"{APP_EXE_BASENAME}.bat",
-                    f"Uninstall_{APP_EXE_BASENAME}.bat",
-                    "01gate_player_errors.log",
-                ):
+                for name in _INSTALL_OWNED_FILES:
                     p = os.path.join(install_dir, name)
                     if os.path.exists(p):
-                        del_parts.append(f'del /f /q "{p}"')
-                for sub_d in ("_internal", "assets"):
+                        del_parts.append(f'if exist "{p}" del /f /q "{p}" 2>nul')
+                for sub_d in _INSTALL_OWNED_DIRS:
                     p_d = os.path.join(install_dir, sub_d)
                     if os.path.isdir(p_d):
-                        del_parts.append(f'rmdir /s /q "{p_d}"')
+                        del_parts.append(f'if exist "{p_d}" rmdir /s /q "{p_d}" 2>nul')
                 if not del_parts:
                     return
-                cmd = "ping 127.0.0.1 -n 3 >nul & " + " & ".join(del_parts)
+                del_chain = " & ".join(del_parts)
+                cmd = (
+                    f'ping 127.0.0.1 -n 3 >nul & '
+                    f'for /l %i in (1,1,12) do @({del_chain} & ping 127.0.0.1 -n 2 >nul)'
+                )
 
             subprocess.Popen(
                 ["cmd.exe", "/c", cmd],
@@ -6638,11 +9447,11 @@ class SetupWorker(QThread):
             errors="replace",
             creationflags=creationflags,
         )
-        assert proc.stdout is not None
-        for line in proc.stdout:
-            clean = line.rstrip()
-            if clean:
-                self.log_line.emit(clean)
+        if proc.stdout is not None:
+            for line in proc.stdout:
+                clean = line.rstrip()
+                if clean:
+                    self.log_line.emit(clean)
         proc.wait()
         return proc.returncode
 
@@ -6653,6 +9462,110 @@ class SetupWorker(QThread):
             if os.path.exists(cand):
                 return cand
         return exe
+
+    def _download_libmpv_windows(self, py_exe: str, target_dir: str) -> Optional[str]:
+        """Download latest libmpv-2.dll from shinchiro/mpv-winbuild-cmake for GPU 4K playback."""
+        import urllib.request
+
+        dl_stage = os.path.join(tempfile.gettempdir(), f"01gate_libmpv_{os.getpid()}")
+        try:
+            os.makedirs(dl_stage, exist_ok=True)
+            api_url = "https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest"
+            req = urllib.request.Request(api_url, headers={"User-Agent": f"01GATE-Player/{APP_VERSION}"})
+            with urllib.request.urlopen(req, timeout=25) as resp:
+                rel = json.loads(resp.read().decode("utf-8"))
+            assets = rel.get("assets", [])
+            asset = None
+            for a in assets:
+                name = str(a.get("name", ""))
+                if name.startswith("mpv-dev-x86_64-") and name.endswith(".7z") and "v3" not in name:
+                    asset = a
+                    break
+            if asset is None:
+                for a in assets:
+                    name = str(a.get("name", ""))
+                    if name.startswith("mpv-dev-x86_64-") and name.endswith(".7z"):
+                        asset = a
+                        break
+            if not asset or not asset.get("browser_download_url"):
+                self.log_line.emit("Warning: could not locate mpv-dev-x86_64 .7z asset on GitHub.")
+                return None
+
+            arc_path = os.path.join(dl_stage, str(asset["name"]))
+            self.log_line.emit(f"Downloading {asset['name']}...")
+            dl_req = urllib.request.Request(
+                asset["browser_download_url"],
+                headers={"User-Agent": f"01GATE-Player/{APP_VERSION}"},
+            )
+            with urllib.request.urlopen(dl_req, timeout=90) as resp, open(arc_path, "wb") as out_f:
+                shutil.copyfileobj(resp, out_f)
+
+            extract_dir = os.path.join(dl_stage, "out")
+            os.makedirs(extract_dir, exist_ok=True)
+            extracted_dll: Optional[str] = None
+
+            def _scan_dll() -> Optional[str]:
+                for root, _dirs, files in os.walk(extract_dir):
+                    for fn in files:
+                        if fn.lower() in ("libmpv-2.dll", "mpv-2.dll"):
+                            return os.path.join(root, fn)
+                return None
+
+            # Method 1: Windows 11 built-in bsdtar (supports .7z natively)
+            tar_exe = shutil.which("tar")
+            if tar_exe:
+                self._run_cmd([tar_exe, "-xf", arc_path, "-C", extract_dir, "libmpv-2.dll"])
+                extracted_dll = _scan_dll()
+
+            # Method 2: 7-Zip CLI if installed
+            if not extracted_dll:
+                seven_z = shutil.which("7z") or r"C:\Program Files\7-Zip\7z.exe"
+                if seven_z and os.path.isfile(seven_z):
+                    self._run_cmd([seven_z, "e", arc_path, f"-o{extract_dir}", "libmpv-2.dll", "-y"])
+                    extracted_dll = _scan_dll()
+
+            # Method 3: Pure-Python py7zr fallback
+            if not extracted_dll:
+                self.log_line.emit("Extracting libmpv-2.dll via py7zr...")
+                rc_7z = self._run_cmd([py_exe, "-c", "import py7zr"])
+                if rc_7z != 0:
+                    self._run_cmd([py_exe, "-m", "pip", "install", "py7zr"])
+                py_code = (
+                    "import py7zr, sys; "
+                    "a = py7zr.SevenZipFile(sys.argv[1], mode='r'); "
+                    "targets = [n for n in a.getnames() if n.lower().endswith('libmpv-2.dll')]; "
+                    "a.extract(path=sys.argv[2], targets=targets) if targets else None; "
+                    "a.close()"
+                )
+                self._run_cmd([py_exe, "-c", py_code, arc_path, extract_dir])
+                extracted_dll = _scan_dll()
+
+            if extracted_dll and os.path.isfile(extracted_dll):
+                os.makedirs(target_dir, exist_ok=True)
+                dst_dll = os.path.join(target_dir, "libmpv-2.dll")
+                shutil.copy2(extracted_dll, dst_dll)
+                dll_sha = ""
+                try:
+                    h = hashlib.sha256()
+                    with open(dst_dll, "rb") as _df:
+                        for _chunk in iter(lambda: _df.read(262144), b""):
+                            h.update(_chunk)
+                    dll_sha = h.hexdigest()
+                except Exception:
+                    pass
+                self.log_line.emit(
+                    f"libmpv-2.dll ready: {dst_dll}"
+                    + (f" (sha256={dll_sha[:16]}...)" if dll_sha else "")
+                )
+                return dst_dll
+
+            self.log_line.emit("Warning: failed to extract libmpv-2.dll; continuing with QtMultimedia.")
+            return None
+        except Exception as exc:
+            self.log_line.emit(f"Warning: libmpv download failed ({exc}); continuing with QtMultimedia.")
+            return None
+        finally:
+            shutil.rmtree(dl_stage, ignore_errors=True)
 
     def run(self):
         staging_dir = os.path.join(tempfile.gettempdir(), f"01gate_setup_stage_{os.getpid()}")
@@ -6667,6 +9580,8 @@ class SetupWorker(QThread):
             final_ico = os.path.join(self.install_dir, "01gate_player.ico")
             shutil.copy2(self.ico_path, final_ico)
 
+            mpv_dll: Optional[str] = None
+            has_imageio_ff = False
             if is_frozen:
                 src_root = os.path.dirname(os.path.abspath(sys.executable))
                 self.progress.emit(28, f"Installing {APP_NAME} files...")
@@ -6689,12 +9604,40 @@ class SetupWorker(QThread):
                 is_exe = True
                 self.progress.emit(82, "Files installed.")
             elif self.install_codecs:
-                self.progress.emit(16, "Checking universal FFmpeg codec pack...")
-                has_ff = find_ffmpeg_exe() is not None
-                if not has_ff:
+                self.progress.emit(12, "Checking libmpv GPU video engine...")
+                rc_mpv_mod = self._run_cmd([py_exe, "-c", "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('mpv') else 1)"])
+                if rc_mpv_mod != 0:
+                    self.log_line.emit("Installing python-mpv wrapper...")
+                    rc_pm = self._run_cmd([py_exe, "-m", "pip", "install", "python-mpv"])
+                    if rc_pm != 0:
+                        self.log_line.emit("Warning: failed to install python-mpv; will fall back to QtMultimedia.")
+
+                src_dir = os.path.dirname(os.path.abspath(self.source_script))
+                mpv_dll = _find_libmpv_dll(
+                    extra_dirs=(src_dir, self.install_dir, os.path.join(self.install_dir, "_internal"))
+                )
+                if sys.platform == "win32" and not mpv_dll:
+                    self.progress.emit(18, "Downloading libmpv-2.dll (GPU 4K video engine)...")
+                    mpv_dll = self._download_libmpv_windows(py_exe, src_dir)
+
+                self.progress.emit(24, "Checking universal FFmpeg codec pack...")
+                has_imageio_ff = (
+                    self._run_cmd(
+                        [py_exe, "-c", "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('imageio_ffmpeg') else 1)"]
+                    )
+                    == 0
+                )
+                if not has_imageio_ff and find_ffmpeg_exe() is None:
                     self.log_line.emit("Installing imageio-ffmpeg...")
                     rc = self._run_cmd([py_exe, "-m", "pip", "install", "imageio-ffmpeg"])
-                    if rc != 0:
+                    if rc == 0:
+                        has_imageio_ff = True
+                        try:
+                            import importlib
+                            importlib.invalidate_caches()
+                        except Exception:
+                            pass
+                    else:
                         self.log_line.emit("Warning: failed to download imageio-ffmpeg; continuing with built-in codecs.")
 
             if not is_frozen and self.build_exe:
@@ -6724,8 +9667,16 @@ class SetupWorker(QThread):
                 if logo_src:
                     sep = ";" if sys.platform == "win32" else ":"
                     cmd += ["--add-data", f"{logo_src}{sep}assets"]
-                if self.install_codecs and find_ffmpeg_exe() is not None:
+                if self.install_codecs and has_imageio_ff:
                     cmd += ["--collect-binaries", "imageio_ffmpeg"]
+                if not mpv_dll:
+                    src_dir = os.path.dirname(os.path.abspath(self.source_script))
+                    mpv_dll = _find_libmpv_dll(
+                        extra_dirs=(src_dir, self.install_dir, os.path.join(self.install_dir, "_internal"))
+                    )
+                if mpv_dll and os.path.isfile(mpv_dll):
+                    sep = ";" if sys.platform == "win32" else ":"
+                    cmd += ["--hidden-import", "mpv", "--add-binary", f"{mpv_dll}{sep}."]
 
                 for excl in (
                     "PyQt6.QtWebEngineCore", "PyQt6.QtWebEngineWidgets",
@@ -6770,6 +9721,10 @@ class SetupWorker(QThread):
                     dst_logo = os.path.join(dst_assets, "01GATE.png")
                     if os.path.normcase(logo_src) != os.path.normcase(dst_logo):
                         shutil.copy2(logo_src, dst_logo)
+                if mpv_dll and os.path.isfile(mpv_dll):
+                    dst_dll = os.path.join(self.install_dir, os.path.basename(mpv_dll))
+                    if os.path.normcase(mpv_dll) != os.path.normcase(dst_dll):
+                        shutil.copy2(mpv_dll, dst_dll)
                 pyw = os.path.join(os.path.dirname(py_exe), "pythonw.exe")
                 launcher = pyw if os.path.exists(pyw) else py_exe
                 with open(os.path.join(self.install_dir, f"{APP_EXE_BASENAME}.bat"), "w", encoding="utf-8") as f:
@@ -6825,6 +9780,13 @@ class SetupWorker(QThread):
                     shutil.rmtree(staging_dir, ignore_errors=True)
             except Exception:
                 pass
+            try:
+                tmp_root = os.path.normcase(os.path.abspath(tempfile.gettempdir())).rstrip("\\/") + os.sep
+                ico_abs = os.path.abspath(self.ico_path)
+                if os.path.normcase(ico_abs).startswith(tmp_root) and os.path.isfile(ico_abs):
+                    os.remove(ico_abs)
+            except OSError:
+                pass
 
 
 class _GlassWizardBase(QDialog):
@@ -6858,11 +9820,31 @@ class _GlassWizardBase(QDialog):
         self.setFixedSize(width, height)
 
         th = _get_theme(self._color_theme)
-        acc_r, acc_g, acc_b = th["accent"]
-        ahi_r, ahi_g, ahi_b = th["accent_hi"]
+        is_light = bool(th.get("is_light", False))
+        acc_r, acc_g, acc_b = th.get("slider_accent", th["accent"])
+        ahi_r, ahi_g, ahi_b = th.get("slider_accent_hi", th["accent_hi"])
         surf_r, surf_g, surf_b = th["surface"]
         deep_r, deep_g, deep_b = th["deep"]
-        swatch = th["swatch"]
+        swatch = "#1F2937" if is_light else th["swatch"]
+        w_fg = "#1A222C" if is_light else "#E2EAE5"
+        w_title = "#12171E" if is_light else "#D4E0D9"
+        w_sub = "#525E6C" if is_light else "#AEBDB5"
+        w_status = "#141921" if is_light else "#EDF5F0"
+        w_kdesc = "#343E4B" if is_light else "#C8D6CE"
+        w_link = "#3E4B5B" if is_light else "#9CB4A7"
+        w_le_bg = "rgba(255, 255, 255, 228)" if is_light else f"rgba({deep_r}, {deep_g}, {deep_b}, 190)"
+        w_le_bd = "rgba(24, 34, 48, 56)" if is_light else "rgba(255, 255, 255, 82)"
+        w_le_focus_bd = "rgba(31, 41, 55, 165)" if is_light else "rgba(255, 255, 255, 135)"
+        w_le_fg = "#141921" if is_light else "#F0F5F2"
+        w_sec_bg = "rgba(255, 255, 255, 210)" if is_light else f"rgba({surf_r}, {surf_g}, {surf_b}, 115)"
+        w_sec_bd = "rgba(24, 34, 48, 52)" if is_light else "rgba(255, 255, 255, 82)"
+        w_sec_fg = "#1D2530" if is_light else "#DCE6E0"
+        w_pri_top = "rgba(56, 68, 86, 238)" if is_light else f"rgba({acc_r}, {acc_g}, {acc_b}, 190)"
+        w_pri_bot = "rgba(32, 41, 54, 246)" if is_light else f"rgba({deep_r}, {deep_g}, {deep_b}, 215)"
+        w_pri_bd = "rgba(20, 28, 40, 120)" if is_light else "rgba(255, 255, 255, 150)"
+        w_pri_hov_top = "rgba(74, 88, 110, 244)" if is_light else f"rgba({ahi_r}, {ahi_g}, {ahi_b}, 190)"
+        w_pri_hov_bot = "rgba(44, 55, 72, 250)" if is_light else f"rgba({acc_r}, {acc_g}, {acc_b}, 215)"
+        w_pri_hov_bd = "rgba(20, 28, 40, 165)" if is_light else "rgba(255, 255, 255, 215)"
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -6897,7 +9879,7 @@ class _GlassWizardBase(QDialog):
         self.setStyleSheet(f"""
             QDialog, QWidget {{
                 background: transparent;
-                color: #E2EAE5;
+                color: {w_fg};
                 font-family: "Segoe UI", sans-serif;
                 font-size: 13.5px;
             }}
@@ -6906,14 +9888,14 @@ class _GlassWizardBase(QDialog):
                 font-size: 13px;
                 font-weight: 700;
                 letter-spacing: 2px;
-                color: #D4E0D9;
+                color: {w_title};
             }}
             QLabel#wizSub {{
-                color: #AEBDB5;
+                color: {w_sub};
                 font-size: 12.8px;
             }}
             QLabel#wizStatus {{
-                color: #EDF5F0;
+                color: {w_status};
                 font-size: 13.5px;
                 font-weight: 600;
             }}
@@ -6925,34 +9907,34 @@ class _GlassWizardBase(QDialog):
             }}
             QLabel#wizKeyDesc {{
                 font-size: 11.8px;
-                color: #C8D6CE;
+                color: {w_kdesc};
             }}
             QPushButton#wizLink {{
                 background: transparent;
                 border: none;
-                color: #9CB4A7;
+                color: {w_link};
                 font-family: "Cascadia Mono", "Consolas", monospace;
                 font-size: 11.5px;
                 padding: 2px 4px;
             }}
             QPushButton#wizLink:hover {{
-                color: #48F3A3;
+                color: {swatch};
                 text-decoration: underline;
             }}
             QLineEdit {{
-                background-color: rgba({deep_r}, {deep_g}, {deep_b}, 190);
-                border: 1px solid rgba(255, 255, 255, 82);
+                background-color: {w_le_bg};
+                border: 1px solid {w_le_bd};
                 border-radius: 8px;
                 padding: 4px 10px;
-                color: #F0F5F2;
+                color: {w_le_fg};
                 font-size: 12.8px;
             }}
             QLineEdit:focus {{
-                border: 1px solid rgba(255, 255, 255, 135);
+                border: 1px solid {w_le_focus_bd};
             }}
             QCheckBox {{
                 spacing: 8px;
-                color: #DCE6E0;
+                color: {w_fg};
                 font-size: 13px;
                 padding: 2px 0px;
             }}
@@ -6969,9 +9951,9 @@ class _GlassWizardBase(QDialog):
             }}
             QPushButton#wizPrimary {{
                 background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-                    stop:0 rgba({acc_r}, {acc_g}, {acc_b}, 190),
-                    stop:1 rgba({deep_r}, {deep_g}, {deep_b}, 215));
-                border: 1px solid rgba(255, 255, 255, 150);
+                    stop:0 {w_pri_top},
+                    stop:1 {w_pri_bot});
+                border: 1px solid {w_pri_bd};
                 border-radius: 10px;
                 padding: 8px 18px;
                 color: #FFFFFF;
@@ -6980,9 +9962,9 @@ class _GlassWizardBase(QDialog):
             }}
             QPushButton#wizPrimary:hover {{
                 background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-                    stop:0 rgba({ahi_r}, {ahi_g}, {ahi_b}, 190),
-                    stop:1 rgba({acc_r}, {acc_g}, {acc_b}, 215));
-                border: 1px solid rgba(255, 255, 255, 215);
+                    stop:0 {w_pri_hov_top},
+                    stop:1 {w_pri_hov_bot});
+                border: 1px solid {w_pri_hov_bd};
             }}
             QPushButton#wizPrimary:disabled {{
                 background: rgba(10, 28, 18, 80);
@@ -6990,11 +9972,11 @@ class _GlassWizardBase(QDialog):
                 border: 1px solid rgba(255, 255, 255, 45);
             }}
             QPushButton#wizSecondary {{
-                background: rgba({surf_r}, {surf_g}, {surf_b}, 115);
-                border: 1px solid rgba(255, 255, 255, 82);
+                background: {w_sec_bg};
+                border: 1px solid {w_sec_bd};
                 border-radius: 10px;
                 padding: 8px 14px;
-                color: #DCE6E0;
+                color: {w_sec_fg};
                 font-size: 13px;
                 font-weight: 500;
             }}
@@ -7048,22 +10030,25 @@ class _GlassWizardBase(QDialog):
             QTimer.singleShot(0, self._apply_glass)
 
     def _apply_glass(self):
-        has_blur, has_corners = set_windows_acrylic_blur(
-            int(self.winId()),
-            blur_enabled=True,
-            round_corners=True,
-            glass_mode=self._glass_mode,
-            glass_opacity=self._glass_opacity,
-            color_theme=self._color_theme,
-        )
-        self.root.set_glass_state(
-            8.0 if has_corners else 14.0,
-            has_blur,
-            False,
-            self._glass_mode,
-            self._glass_opacity,
-            self._color_theme,
-        )
+        try:
+            has_blur, has_corners = set_windows_acrylic_blur(
+                int(self.winId()),
+                blur_enabled=True,
+                round_corners=True,
+                glass_mode=self._glass_mode,
+                glass_opacity=self._glass_opacity,
+                color_theme=self._color_theme,
+            )
+            self.root.set_glass_state(
+                8.0 if has_corners else 14.0,
+                has_blur,
+                False,
+                self._glass_mode,
+                self._glass_opacity,
+                self._color_theme,
+            )
+        except RuntimeError:
+            pass
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton and event.position().y() <= 48:
@@ -7399,12 +10384,13 @@ class DonateQrDialog(_GlassWizardBase):
         net_lbl = QLabel(networks_note)
         net_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         net_lbl.setWordWrap(True)
-        net_lbl.setStyleSheet("color: #DCE8E1; font-size: 12.2px; font-weight: 500;")
+        net_lbl.setStyleSheet(f"color: {'#1B222C' if _is_light_theme(self._color_theme) else '#DCE8E1'}; font-size: 12.2px; font-weight: 500;")
         self.body_layout.addWidget(net_lbl)
 
         qr_holder = QFrame()
+        qr_bd = "rgba(24, 34, 48, 52)" if _is_light_theme(self._color_theme) else "rgba(255, 255, 255, 220)"
         qr_holder.setStyleSheet(
-            "QFrame { background-color: #FFFFFF; border-radius: 14px; border: 1px solid rgba(255, 255, 255, 220); }"
+            f"QFrame {{ background-color: #FFFFFF; border-radius: 14px; border: 1px solid {qr_bd}; }}"
         )
         qr_lay = QVBoxLayout(qr_holder)
         qr_lay.setContentsMargins(12, 12, 12, 12)
@@ -7451,12 +10437,25 @@ class DonateQrDialog(_GlassWizardBase):
         btn_row.addWidget(btn_close)
         self.body_layout.addLayout(btn_row)
 
+    def _reset_copy_btn(self):
+        try:
+            self.btn_copy.setText("Copy Address")
+        except RuntimeError:
+            pass
+
     def _copy_addr(self, address: str):
         cb = QApplication.clipboard()
         if cb is not None:
             cb.setText(address)
         self.btn_copy.setText("Copied!")
-        QTimer.singleShot(1400, lambda: self.btn_copy.setText("Copy Address"))
+        t = getattr(self, "_copy_reset_timer", None)
+        if t is None:
+            t = QTimer(self)
+            t.setSingleShot(True)
+            t.setInterval(1400)
+            t.timeout.connect(self._reset_copy_btn)
+            self._copy_reset_timer = t
+        t.start()
 
 
 class About01GateDialog(_GlassWizardBase):
@@ -7504,10 +10503,15 @@ class About01GateDialog(_GlassWizardBase):
             wm_lbl.setFixedSize(wm_pm.size())
             hero_row.addWidget(wm_lbl)
 
+        _ab_light = _is_light_theme(self._color_theme)
+        _ab_pri = "#161C24" if _ab_light else "#DCE6E0"
+        _ab_mut = "#556170" if _ab_light else "#A6B8AE"
+        _ab_hdr = "#424F5E" if _ab_light else "#9BB0A5"
+
         player_lbl = QLabel("PLAYER")
         player_lbl.setStyleSheet(
             'font-family: "Cascadia Mono", "Consolas", sans-serif;'
-            "font-size: 15px; font-weight: 600; letter-spacing: 2.5px; color: #DCE6E0;"
+            f"font-size: 15px; font-weight: 600; letter-spacing: 2.5px; color: {_ab_pri};"
         )
         hero_row.addWidget(player_lbl)
         hero_box_lay.addLayout(hero_row)
@@ -7515,7 +10519,7 @@ class About01GateDialog(_GlassWizardBase):
         ver_lbl = QLabel(f"Version {APP_VERSION}  ·  Free & Open Source  ·  Liquid Glass Media Player")
         ver_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         ver_lbl.setObjectName("wizSub")
-        ver_lbl.setStyleSheet("font-size: 11.8px; color: #A6B8AE;")
+        ver_lbl.setStyleSheet(f"font-size: 11.8px; color: {_ab_mut};")
         hero_box_lay.addWidget(ver_lbl)
         self.body_layout.addWidget(hero_box)
 
@@ -7531,7 +10535,7 @@ class About01GateDialog(_GlassWizardBase):
         gw_desc = QLabel("01gate.com — one API key for top AI models · save 70%.")
         gw_desc.setWordWrap(True)
         gw_desc.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        gw_desc.setStyleSheet("color: #DCE8E1; font-size: 12.2px;")
+        gw_desc.setStyleSheet(f"color: {_ab_pri}; font-size: 12.2px;")
         gw_lay.addWidget(gw_desc)
 
         btn_row = QHBoxLayout()
@@ -7570,7 +10574,7 @@ class About01GateDialog(_GlassWizardBase):
         kb_hdr = QLabel("KEYBOARD SHORTCUTS")
         kb_hdr.setStyleSheet(
             'font-family: "Cascadia Mono", "Consolas", monospace;'
-            "font-size: 10.5px; font-weight: 700; letter-spacing: 2px; color: #9BB0A5;"
+            f"font-size: 10.5px; font-weight: 700; letter-spacing: 2px; color: {_ab_hdr};"
         )
         kb_lay.addWidget(kb_hdr)
 
@@ -7617,10 +10621,10 @@ class About01GateDialog(_GlassWizardBase):
         dn_hdr = QLabel("DONATE")
         dn_hdr.setStyleSheet(
             'font-family: "Cascadia Mono", "Consolas", monospace;'
-            "font-size: 10.5px; font-weight: 700; letter-spacing: 2px; color: #9BB0A5;"
+            f"font-size: 10.5px; font-weight: 700; letter-spacing: 2px; color: {_ab_hdr};"
         )
         dn_hint = QLabel("USDT preferred on BSC (BEP-20)  ·  native coins welcome")
-        dn_hint.setStyleSheet("font-size: 10.2px; color: #92A89C;")
+        dn_hint.setStyleSheet(f"font-size: 10.2px; color: {_ab_mut};")
         dn_hdr_row.addWidget(dn_hdr)
         dn_hdr_row.addStretch(1)
         dn_hdr_row.addWidget(dn_hint)
@@ -7641,7 +10645,7 @@ class About01GateDialog(_GlassWizardBase):
             w_lbl.setToolTip(net_note)
 
             w_sub = QLabel(net_note)
-            w_sub.setStyleSheet("font-size: 9.0px; color: #8CA296;")
+            w_sub.setStyleSheet(f"font-size: 9.0px; color: {_ab_mut};")
             w_sub.setToolTip(net_note)
 
             lbl_lay.addWidget(w_lbl)
@@ -7686,7 +10690,7 @@ class About01GateDialog(_GlassWizardBase):
         foot.setContentsMargins(0, 1, 0, 0)
         foot_lbl = QLabel("01gate.com  ·  github.com/01gate-dev")
         foot_lbl.setStyleSheet(
-            'font-family: "Cascadia Mono", "Consolas", monospace; font-size: 10.8px; color: #8A9D93;'
+            f'font-family: "Cascadia Mono", "Consolas", monospace; font-size: 10.8px; color: {_ab_mut};'
         )
         btn_close = QPushButton("Close")
         btn_close.setObjectName("wizSecondary")
@@ -7719,30 +10723,53 @@ class About01GateDialog(_GlassWizardBase):
             color_theme=self._color_theme,
             parent=self,
         )
+        dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         geo = self.frameGeometry()
-        dlg.move(geo.center() - dlg.rect().center())
+        screen = self.screen() or QApplication.primaryScreen()
+        avail = screen.availableGeometry() if screen is not None else QRect(0, 0, 1920, 1080)
+        x = max(avail.left() + 8, min(avail.right() - dlg.width() - 8, geo.center().x() - dlg.width() // 2))
+        y = max(avail.top() + 8, min(avail.bottom() - dlg.height() - 8, geo.center().y() - dlg.height() // 2))
+        dlg.move(x, y)
         dlg.exec()
+
+    @staticmethod
+    def _reset_wallet_btn(btn: QPushButton):
+        try:
+            btn.setText("Copy")
+        except RuntimeError:
+            pass
 
     def _copy_wallet(self, address: str, btn: QPushButton):
         cb = QApplication.clipboard()
         if cb is not None:
             cb.setText(address)
         btn.setText("Copied")
-        QTimer.singleShot(1400, lambda b=btn: b.setText("Copy"))
+        t = getattr(btn, "_copy_reset_timer", None)
+        if t is None:
+            t = QTimer(btn)
+            t.setSingleShot(True)
+            t.setInterval(1400)
+            t.timeout.connect(lambda b=btn: self._reset_wallet_btn(b))
+            btn._copy_reset_timer = t
+        t.start()
 
 class _SwatchButton(QPushButton):
     """Circular glowing swatch dot for the right-click Color Theme Palette popup."""
 
-    def __init__(self, theme_id: str, is_selected: bool, parent=None):
+    def __init__(self, theme_id: str, is_selected: bool, parent=None, on_light_bg: bool = False):
         super().__init__("", parent)
         self.theme_id = theme_id
         self.is_selected = is_selected
-        self.swatch_color = QColor(_get_theme(theme_id)["swatch"])
+        self._on_light_bg = bool(on_light_bg)
+        th = _get_theme(theme_id)
+        self.swatch_color = QColor(th["swatch"])
+        self.swatch_bg = QColor(th["swatch_bg"]) if "swatch_bg" in th else None
+        self._is_light_swatch = bool(th.get("is_light", False))
         self._hovered = False
         self.setFixedSize(26, 26)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.setToolTip(_get_theme(theme_id)["label"])
+        self.setToolTip(th["label"])
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
 
     def enterEvent(self, event):
@@ -7762,19 +10789,51 @@ class _SwatchButton(QPushButton):
         cy = self.height() / 2.0
 
         if self.is_selected or self._hovered:
-            ring_pen = QPen(QColor("#FFFFFF" if self.is_selected else "#C8D6CE"), 1.6 if self.is_selected else 1.2)
+            if self._on_light_bg:
+                ring_col = QColor("#151B24" if self.is_selected else "#6A7686")
+            else:
+                ring_col = QColor("#FFFFFF" if self.is_selected else "#C8D6CE")
+            ring_pen = QPen(ring_col, 1.6 if self.is_selected else 1.2)
             painter.setPen(ring_pen)
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawEllipse(QPointF(cx, cy), 11.2, 11.2)
 
         r = 8.4 if (self.is_selected or self._hovered) else 7.6
-        grad = QRadialGradient(QPointF(cx - 2.4, cy - 2.4), r * 1.6)
-        grad.setColorAt(0.0, self.swatch_color.lighter(135))
-        grad.setColorAt(0.65, self.swatch_color)
-        grad.setColorAt(1.0, self.swatch_color.darker(130))
-        painter.setPen(QPen(QColor(255, 255, 255, 115), 0.9))
-        painter.setBrush(QBrush(grad))
-        painter.drawEllipse(QPointF(cx, cy), r, r)
+        if self.swatch_bg is not None:
+            # Dual-tone split orb (e.g. Black + Orange)
+            orb_path = QPainterPath()
+            orb_path.addEllipse(QPointF(cx, cy), r, r)
+            painter.save()
+            painter.setClipPath(orb_path)
+            painter.fillRect(QRectF(cx - r, cy - r, r * 2.0, r * 2.0), self.swatch_bg)
+            tri = QPolygonF([
+                QPointF(cx + r, cy - r),
+                QPointF(cx + r, cy + r),
+                QPointF(cx - r, cy + r),
+            ])
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QBrush(self.swatch_color))
+            painter.drawPolygon(tri)
+            painter.restore()
+            border_col = QColor(24, 34, 48, 120) if self._on_light_bg else QColor(255, 255, 255, 135)
+            painter.setPen(QPen(border_col, 0.95))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawEllipse(QPointF(cx, cy), r, r)
+        else:
+            grad = QRadialGradient(QPointF(cx - 2.4, cy - 2.4), r * 1.6)
+            if self._is_light_swatch:
+                grad.setColorAt(0.0, QColor("#FFFFFF"))
+                grad.setColorAt(0.70, QColor("#F2F5FA"))
+                grad.setColorAt(1.0, QColor("#CDD6E2"))
+                border_col = QColor(24, 34, 48, 115)
+            else:
+                grad.setColorAt(0.0, self.swatch_color.lighter(135))
+                grad.setColorAt(0.65, self.swatch_color)
+                grad.setColorAt(1.0, self.swatch_color.darker(130))
+                border_col = QColor(24, 34, 48, 70) if self._on_light_bg else QColor(255, 255, 255, 115)
+            painter.setPen(QPen(border_col, 0.95))
+            painter.setBrush(QBrush(grad))
+            painter.drawEllipse(QPointF(cx, cy), r, r)
         painter.end()
 
 
@@ -7801,10 +10860,11 @@ class ThemePickerPopup(QDialog):
         lay.setContentsMargins(14, 12, 14, 12)
         lay.setSpacing(7)
 
+        tp_light = _is_light_theme(self._active_theme)
         hdr = QLabel("COLOR THEMES")
         hdr.setStyleSheet(
             'font-family: "Cascadia Mono", "Consolas", monospace;'
-            "font-size: 11px; font-weight: 700; letter-spacing: 2px; color: #C6D4CC;"
+            f"font-size: 11px; font-weight: 700; letter-spacing: 2px; color: {'#1D2530' if tp_light else '#C6D4CC'};"
         )
         lay.addWidget(hdr)
 
@@ -7816,11 +10876,11 @@ class ThemePickerPopup(QDialog):
             glbl.setFixedWidth(84)
             glbl.setStyleSheet(
                 'font-family: "Cascadia Mono", "Consolas", monospace;'
-                "font-size: 10px; font-weight: 600; color: #9BB0A5;"
+                f"font-size: 10px; font-weight: 600; color: {'#525F6E' if tp_light else '#9BB0A5'};"
             )
             row.addWidget(glbl)
             for tid in theme_ids:
-                sw = _SwatchButton(tid, tid == self._active_theme, self)
+                sw = _SwatchButton(tid, tid == self._active_theme, self, on_light_bg=tp_light)
                 sw.clicked.connect(lambda _c=False, t=tid: self._choose(t))
                 row.addWidget(sw)
             row.addStretch(1)
@@ -7887,15 +10947,17 @@ class GlassControlPopup(QDialog):
 
         hdr_row = QHBoxLayout()
         hdr_row.setContentsMargins(0, 0, 0, 0)
+        gc_light = _is_light_theme(self._color_theme)
         hdr = QLabel("GLASS & OPACITY")
         hdr.setStyleSheet(
             'font-family: "Cascadia Mono", "Consolas", monospace;'
-            "font-size: 11px; font-weight: 700; letter-spacing: 2px; color: #C6D4CC;"
+            f"font-size: 11px; font-weight: 700; letter-spacing: 2px; color: {'#1D2530' if gc_light else '#C6D4CC'};"
         )
+        val_col = "#141921" if gc_light else _get_theme(self._color_theme)["swatch"]
         self.val_lbl = QLabel(f"{self._glass_opacity}%")
         self.val_lbl.setStyleSheet(
             'font-family: "Cascadia Mono", "Consolas", monospace;'
-            f"font-size: 12px; font-weight: 700; color: {_get_theme(self._color_theme)['swatch']};"
+            f"font-size: 12px; font-weight: 700; color: {val_col};"
         )
         hdr_row.addWidget(hdr)
         hdr_row.addStretch(1)
@@ -7931,10 +10993,11 @@ class GlassControlPopup(QDialog):
         sl_row = QHBoxLayout()
         sl_row.setContentsMargins(0, 2, 0, 0)
         sl_row.setSpacing(8)
+        _mm_col = "#525F6E" if gc_light else "#90A49A"
         min_lbl = QLabel("10%")
-        min_lbl.setStyleSheet('font-family: "Cascadia Mono", "Consolas", monospace; font-size: 10px; color: #90A49A;')
+        min_lbl.setStyleSheet(f'font-family: "Cascadia Mono", "Consolas", monospace; font-size: 10px; color: {_mm_col};')
         max_lbl = QLabel("100%")
-        max_lbl.setStyleSheet('font-family: "Cascadia Mono", "Consolas", monospace; font-size: 10px; color: #90A49A;')
+        max_lbl.setStyleSheet(f'font-family: "Cascadia Mono", "Consolas", monospace; font-size: 10px; color: {_mm_col};')
 
         self.opacity_slider = LiquidGlassSlider(Qt.Orientation.Horizontal, wheel_step=5)
         self.opacity_slider.setRange(10, 100)
@@ -8065,11 +11128,12 @@ class SpeedControlPopup(QDialog):
         lay.setContentsMargins(10, 10, 10, 10)
         lay.setSpacing(4)
 
+        sp_light = _is_light_theme(self._color_theme)
         hdr = QLabel("SPEED")
         hdr.setAlignment(Qt.AlignmentFlag.AlignCenter)
         hdr.setStyleSheet(
             'font-family: "Cascadia Mono", "Consolas", monospace;'
-            "font-size: 10px; font-weight: 700; letter-spacing: 2px; color: #9CB2A6; padding-bottom: 2px;"
+            f"font-size: 10px; font-weight: 700; letter-spacing: 2px; color: {'#4A5666' if sp_light else '#9CB2A6'}; padding-bottom: 2px;"
         )
         lay.addWidget(hdr)
 
@@ -8157,7 +11221,10 @@ class _GlassCheckBox(QCheckBox):
             p3 = QPointF(box.left() + 12.6, box.top() + 4.7)
             painter.drawPolyline(QPolygonF([p1, p2, p3]))
 
-        text_col = QColor("#E0EAE4") if self.isEnabled() else QColor("#8DA096")
+        if bool(th.get("is_light", False)):
+            text_col = QColor("#1A222C") if self.isEnabled() else QColor("#7A8694")
+        else:
+            text_col = QColor("#E0EAE4") if self.isEnabled() else QColor("#8DA096")
         painter.setPen(text_col)
         painter.setFont(self.font())
         text_rect = QRectF(box.right() + 9.0, 0.0, max(0.0, self.width() - box.right() - 10.0), float(self.height()))
@@ -8195,7 +11262,7 @@ class ApexSetupWizard(_GlassWizardBase):
         self.body_layout.addLayout(brand_row)
 
         sub = QLabel(
-            "Liquid Glass audio & video player with Auto-Mini PiP, 34 themes, and smooth playback controls.\n"
+            "Liquid Glass audio & video player with Auto-Mini PiP, 36 themes, and smooth playback controls.\n"
             "Installs for the current user — no administrator rights required."
         )
         sub.setObjectName("wizSub")
@@ -8239,7 +11306,7 @@ class ApexSetupWizard(_GlassWizardBase):
         self.cb_start.setChecked(True)
         self.cb_assoc = _GlassCheckBox("Register video & audio file associations (mp4, mkv, avi, mp3, wav...)")
         self.cb_assoc.setChecked(True)
-        self.cb_codecs = _GlassCheckBox("Install isolated FFmpeg codec pack (never touches K-Lite)")
+        self.cb_codecs = _GlassCheckBox("Install isolated libmpv GPU engine & FFmpeg codecs (never touches K-Lite)")
         self.cb_codecs.setChecked(True)
 
         for cb in (self.cb_exe, self.cb_desktop, self.cb_start, self.cb_assoc, self.cb_codecs):
@@ -8352,7 +11419,11 @@ class ApexSetupWizard(_GlassWizardBase):
         btn_row.addWidget(self.btn_install)
         btn_row.addWidget(self.btn_finish)
         self.body_layout.addLayout(btn_row)
-        self._sync_wizard_height()
+
+    def reject(self):
+        if self.worker is not None and self.worker.isRunning():
+            return
+        super().reject()
 
     def _browse_dir(self):
         chosen = QFileDialog.getExistingDirectory(self, f"Choose {APP_NAME} install folder", self.dir_edit.text())
@@ -8378,7 +11449,17 @@ class ApexSetupWizard(_GlassWizardBase):
         self._sync_wizard_height()
 
     def _run_uninstall_from_setup(self):
-        dlg = ApexUninstallDialog(self._app_icon, install_dir=self.existing_dir)
+        can_sync = (
+            (not getattr(sys, "frozen", False))
+            and bool(self.existing_dir)
+            and os.path.normcase(os.path.abspath(self.existing_dir))
+            != os.path.normcase(os.path.dirname(self.source_script))
+        )
+        dlg = ApexUninstallDialog(
+            self._app_icon,
+            install_dir=self.existing_dir,
+            sync_cleanup_dir=can_sync,
+        )
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self.existing_dir = None
             self.btn_uninstall_existing.hide()
@@ -8447,13 +11528,14 @@ class ApexSetupWizard(_GlassWizardBase):
         self.btn_install.setEnabled(True)
         self.btn_cancel.setEnabled(True)
         self.btn_win_close.setEnabled(True)
+        self.btn_uninstall_existing.setVisible(self.existing_dir is not None)
         self.status_lbl.setText(f"Installation error: {err_text}")
         self.log_view.show()
         self.btn_details.setText("Hide Log")
         self._sync_wizard_height()
 
     def _finish_and_launch(self):
-        if self.cb_open_defaults.isVisible() and self.cb_open_defaults.isChecked():
+        if sys.platform == "win32" and self.cb_open_defaults.isVisible() and self.cb_open_defaults.isChecked():
             try:
                 os.startfile(f"ms-settings:defaultapps?registeredAppUser={APP_NAME}")
             except Exception:
@@ -8468,6 +11550,7 @@ class ApexSetupWizard(_GlassWizardBase):
                     subprocess.Popen(
                         [self.installed_target],
                         cwd=os.path.dirname(self.installed_target),
+                        stdin=subprocess.DEVNULL,
                         close_fds=True,
                     )
                 else:
@@ -8477,6 +11560,7 @@ class ApexSetupWizard(_GlassWizardBase):
                     subprocess.Popen(
                         [launcher, self.installed_target],
                         cwd=os.path.dirname(self.installed_target),
+                        stdin=subprocess.DEVNULL,
                         close_fds=True,
                     )
             except Exception as exc:
@@ -8485,13 +11569,70 @@ class ApexSetupWizard(_GlassWizardBase):
         self.accept()
 
 
+class _UninstallWorker(QThread):
+    """Background worker so uninstalling never freezes the GUI thread while waiting for the player to exit."""
+
+    status_changed = pyqtSignal(str)
+    finished_ok = pyqtSignal(bool)
+    finished_err = pyqtSignal(str)
+
+    def __init__(
+        self,
+        wipe_data: bool,
+        install_dir: Optional[str] = None,
+        sync_cleanup_dir: bool = False,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.wipe_data = bool(wipe_data)
+        self.install_dir = install_dir
+        self.sync_cleanup_dir = bool(sync_cleanup_dir)
+
+    def run(self):
+        try:
+            self.status_changed.emit(f"Closing running instances of {APP_NAME}...")
+            _request_running_player_quit()
+
+            self.status_changed.emit("Cleaning up Windows registry and shortcuts...")
+            unregister_windows_associations()
+            _unregister_windows_uninstaller()
+
+            desktop_lnk = os.path.join(_windows_desktop_dir(), f"{APP_NAME}.lnk")
+            if os.path.exists(desktop_lnk):
+                try:
+                    os.remove(desktop_lnk)
+                except Exception:
+                    pass
+
+            sm_dir = _windows_start_menu_app_dir()
+            if os.path.isdir(sm_dir):
+                shutil.rmtree(sm_dir, ignore_errors=True)
+
+            if self.wipe_data:
+                data_dir = _app_data_dir()
+                if os.path.isdir(data_dir):
+                    shutil.rmtree(data_dir, ignore_errors=True)
+
+            cleaned_sync = False
+            if self.sync_cleanup_dir and self.install_dir:
+                self.status_changed.emit(f"Removing {APP_NAME} files...")
+                cleaned_sync = _cleanup_install_dir_now(self.install_dir)
+
+            self.finished_ok.emit(cleaned_sync)
+        except Exception as exc:
+            self.finished_err.emit(str(exc))
+
+
 class ApexUninstallDialog(_GlassWizardBase):
     """Liquid Glass uninstaller for 01GATE Player (also invoked from Windows Installed Apps)."""
 
-    def __init__(self, app_icon: QIcon, install_dir: Optional[str] = None):
+    def __init__(self, app_icon: QIcon, install_dir: Optional[str] = None, sync_cleanup_dir: bool = False):
         super().__init__(f"UNINSTALL  {APP_SHORT_NAME}", 475, 290, app_icon, color_theme="racing", glass_mode="deep", glass_opacity=100)
         self.install_dir = install_dir or _get_existing_install_dir() or _app_base_dir()
+        self._sync_cleanup_dir = bool(sync_cleanup_dir)
         self._did_uninstall = False
+        self._dir_cleaned_sync = False
+        self._worker: Optional[_UninstallWorker] = None
 
         self.msg_lbl = QLabel(
             f"Uninstall {APP_NAME} from this computer?\n\n"
@@ -8534,49 +11675,58 @@ class ApexUninstallDialog(_GlassWizardBase):
         btn_row.addWidget(self.btn_done)
         self.body_layout.addLayout(btn_row)
 
+    def reject(self):
+        if self._worker is not None and self._worker.isRunning():
+            return
+        if self._did_uninstall:
+            self.accept()
+            return
+        super().reject()
+
     def _perform_uninstall(self):
+        if self._worker is not None and self._worker.isRunning():
+            return
         self.btn_remove.setEnabled(False)
         self.btn_cancel.setEnabled(False)
+        self.btn_win_close.setEnabled(False)
         self.cb_wipe_data.setEnabled(False)
         self.msg_lbl.setText(f"Uninstalling {APP_NAME}...")
-        QApplication.processEvents()
 
-        try:
-            _request_running_player_quit()
-            unregister_windows_associations()
-            _unregister_windows_uninstaller()
+        self._worker = _UninstallWorker(
+            wipe_data=self.cb_wipe_data.isChecked(),
+            install_dir=self.install_dir,
+            sync_cleanup_dir=self._sync_cleanup_dir,
+            parent=self,
+        )
+        self._worker.status_changed.connect(self.msg_lbl.setText)
+        self._worker.finished_ok.connect(self._on_uninstall_ok)
+        self._worker.finished_err.connect(self._on_uninstall_err)
+        self._worker.start()
 
-            desktop_lnk = os.path.join(_windows_desktop_dir(), f"{APP_NAME}.lnk")
-            if os.path.exists(desktop_lnk):
-                try:
-                    os.remove(desktop_lnk)
-                except Exception:
-                    pass
+    def _on_uninstall_ok(self, cleaned_sync: bool):
+        self._did_uninstall = True
+        self._dir_cleaned_sync = bool(cleaned_sync)
+        self.msg_lbl.setText(
+            f"{APP_NAME} has been uninstalled.\n"
+            "Shortcuts and Windows registry entries have been cleaned up."
+        )
+        self.cb_wipe_data.hide()
+        self.btn_cancel.hide()
+        self.btn_remove.hide()
+        self.btn_done.show()
+        self.btn_win_close.setEnabled(True)
 
-            sm_dir = _windows_start_menu_app_dir()
-            if os.path.isdir(sm_dir):
-                shutil.rmtree(sm_dir, ignore_errors=True)
-
-            if self.cb_wipe_data.isChecked():
-                data_dir = _app_data_dir()
-                if os.path.isdir(data_dir):
-                    shutil.rmtree(data_dir, ignore_errors=True)
-
-            self._did_uninstall = True
-            self.msg_lbl.setText(
-                f"{APP_NAME} has been uninstalled.\n"
-                "Shortcuts and Windows registry entries have been cleaned up."
-            )
-            self.cb_wipe_data.hide()
-            self.btn_cancel.hide()
-            self.btn_remove.hide()
-            self.btn_done.show()
-        except Exception as exc:
-            self.msg_lbl.setText(f"Uninstall error: {exc}")
-            self.btn_cancel.setEnabled(True)
+    def _on_uninstall_err(self, err_text: str):
+        self.msg_lbl.setText(f"Uninstall error: {err_text}")
+        self.btn_cancel.setEnabled(True)
+        self.btn_remove.setEnabled(True)
+        self.cb_wipe_data.setEnabled(True)
+        self.btn_win_close.setEnabled(True)
 
     def done(self, result):
-        if self._did_uninstall and self.install_dir:
+        if self._worker is not None and self._worker.isRunning():
+            return
+        if self._did_uninstall and self.install_dir and not self._dir_cleaned_sync:
             _schedule_install_dir_cleanup(self.install_dir)
         super().done(result)
 
@@ -8611,6 +11761,10 @@ def main():
             _safe_print(f"[{APP_NAME}] Unregister failed: {info}")
             sys.exit(1)
 
+    if "--setup" in args and getattr(sys, "frozen", False):
+        show_error_dialog(APP_NAME, "--setup works only from source (01GATE_Player_Setup.bat).")
+        sys.exit(1)
+
     if "--setup" in args:
         if sys.platform == "win32":
             try:
@@ -8639,12 +11793,6 @@ def main():
 
     file_args = [a for a in args if not a.startswith("--")]
 
-    log_event(
-        "INFO",
-        f"=== {APP_NAME} v{APP_VERSION} start | frozen={getattr(sys, 'frozen', False)} | Python {sys.version.split()[0]} | PyQt {PYQT_VERSION_STR} | Qt {QT_VERSION_STR} | Log: {LOG_PATH} ===",
-    )
-    qInstallMessageHandler(_qt_message_handler)
-
     if sys.platform == "win32":
         try:
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID)
@@ -8653,14 +11801,34 @@ def main():
 
     app = QApplication(sys.argv)
 
-    if file_args and _send_to_existing_instance(file_args):
+    _inst_lock = None
+    owns_ipc_lock = True
+    if QLockFile is not None:
+        _inst_lock = QLockFile(os.path.join(_app_data_dir(), "instance.lock"))
+        _inst_lock.setStaleLockTime(0)
+        owns_ipc_lock = bool(_inst_lock.tryLock(0))
+        if not owns_ipc_lock:
+            if file_args:
+                for _ in range(25):  # wait up to ~5s while first instance brings up IPC server
+                    if _send_to_existing_instance(file_args):
+                        sys.exit(0)
+                    time.sleep(0.2)
+            # Without file_args or if IPC did not come up: allow opening a secondary window without hijacking IPC
+    elif file_args and _send_to_existing_instance(file_args):
         sys.exit(0)
+
+    log_event(
+        "INFO",
+        f"=== {APP_NAME} v{APP_VERSION} start | frozen={getattr(sys, 'frozen', False)} | Python {sys.version.split()[0]} | PyQt {PYQT_VERSION_STR} | Qt {QT_VERSION_STR} | Log: {LOG_PATH} ===",
+    )
+    qInstallMessageHandler(_qt_message_handler)
 
     app_icon = create_app_icon()
     app.setWindowIcon(app_icon)
 
     window = ApexMediaPlayer(app_icon=app_icon)
-    window.start_ipc_server()
+    if owns_ipc_lock:
+        window.start_ipc_server()
     app.aboutToQuit.connect(window.cleanup)
     app.installEventFilter(window)
     window.show()
