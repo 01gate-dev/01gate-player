@@ -76,6 +76,17 @@ jobs:
             --exclude-module pandas `
             01gate_player.py
 
+      - name: Smoke-test Windows binary (icon export + PyQt6/libmpv load)
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          $p = Start-Process -FilePath "dist/01GATE_Player/01GATE_Player.exe" -ArgumentList "--export-ico", "smoke_win.ico" -Wait -PassThru -NoNewWindow
+          if ($p.ExitCode -ne 0) { throw "Windows smoke test exited with code $($p.ExitCode)" }
+          if (-not (Test-Path "smoke_win.ico") -or (Get-Item "smoke_win.ico").Length -lt 1000) { throw "Windows smoke test did not produce valid smoke_win.ico" }
+          Write-Host "Windows smoke test PASSED ($((Get-Item 'smoke_win.ico').Length) bytes)"
+          Remove-Item "smoke_win.ico" -Force
+
       - name: Package Windows portable archive & Source Setup archive
         shell: pwsh
         run: |
@@ -170,6 +181,16 @@ jobs:
             --exclude-module pandas \
             01gate_player.py
 
+      - name: Smoke-test macOS bundle (icon export + PyQt6/libmpv load)
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          "dist/01GATE Player.app/Contents/MacOS/01GATE Player" --export-ico /tmp/smoke_mac.ico
+          test -s /tmp/smoke_mac.ico
+          ls -lh /tmp/smoke_mac.ico
+          rm -f /tmp/smoke_mac.ico
+          echo "macOS smoke test PASSED"
+
       - name: Package macOS release archive
         run: |
           mkdir -p macos-stage
@@ -238,6 +259,16 @@ jobs:
             --exclude-module numpy \
             --exclude-module pandas \
             01gate_player.py
+
+      - name: Smoke-test Linux binary (icon export + PyQt6/libmpv load)
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          ./dist/01GATE_Player/01GATE_Player --export-ico /tmp/smoke_linux.ico
+          test -s /tmp/smoke_linux.ico
+          ls -lh /tmp/smoke_linux.ico
+          rm -f /tmp/smoke_linux.ico
+          echo "Linux smoke test PASSED"
 
       - name: Package Linux release archive
         run: |
