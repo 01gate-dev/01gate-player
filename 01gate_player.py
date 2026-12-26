@@ -11762,10 +11762,6 @@ def main():
             _safe_print(f"[{APP_NAME}] Unregister failed: {info}")
             sys.exit(1)
 
-    if "--setup" in args and getattr(sys, "frozen", False):
-        show_error_dialog(APP_NAME, "--setup works only from source (01GATE_Player_Setup.bat).")
-        sys.exit(1)
-
     if "--setup" in args:
         if sys.platform == "win32":
             try:
